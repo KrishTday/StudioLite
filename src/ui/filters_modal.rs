@@ -1,0 +1,306 @@
+use crate::capture::enumerate::enumerate_monitors;
+use crate::config::{AppConfig, ColorCorrectionFilter, SharpenFilter, SourceTransform};
+use crate::state::SharedRuntime;
+use crate::ui::theme;
+use crate::ui::window_host::{HostNotifier, ProjectorTarget};
+use egui::{Color32, RichText};
+
+fn filter_slider(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    label: &str,
+    default_val: f32,
+    decimals: usize,
+    suffix: Option<&str>,
+) -> bool {
+    let mut slider = egui::Slider::new(value, range)
+        .text(label)
+        .fixed_decimals(decimals);
+    if let Some(sfx) = suffix {
+        slider = slider.suffix(sfx);
+    }
+    let resp = ui
+        .add(slider)
+        .on_hover_text("Drag to adjust live • Double-click to reset");
+    if resp.double_clicked() {
+        *value = default_val;
+        true
+    } else {
+        resp.changed()
+    }
+}
+
+/// Live GPU Filter & Transform Inspector window (Sharpen + Color Correction + Crop/Transform).
+pub fn show_filters_window(
+    ctx: &egui::Context,
+    config: &mut AppConfig,
+    target_source_id: &mut Option<String>,
+    runtime: &SharedRuntime,
+    notifier: &HostNotifier,
+) -> bool {
+    let Some(source_id) = target_source_id.clone() else {
+        return false;
+    };
+
+    let mut dirty = false;
+    let mut keep_open = true;
+    let canvas_w = config.video.canvas_width;
+    let canvas_h = config.video.canvas_height;
+    let output_dir = config.output_dir.clone();
+
+    let source_title = config
+        .active_scene()
+        .and_then(|s| s.sources.iter().find(|src| src.id == source_id))
+        .map(|src| src.name.clone())
+        .unwrap_or_else(|| "Source".to_string());
+
+    let screen = ctx.screen_rect();
+    let safe_bounds = screen.shrink2(egui::Vec2::new(16.0, 28.0));
+
+    egui::Window::new(format!("✨ GPU Filters — {}", source_title))
+        .open(&mut keep_open)
+        .collapsible(true)
+        .resizable(true)
+        .constrain_to(safe_bounds)
+        .default_width(390.0)
+        .max_height(safe_bounds.height().max(300.0))
+        .vscroll(true)
+        .show(ctx, |ui| {
+            let Some(scene) = config.active_scene_mut() else {
+                return;
+            };
+            let Some(src) = scene.sources.iter_mut().find(|s| s.id == source_id) else {
+                ui.label("Selected source no longer exists in active scene.");
+                return;
+            };
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Live GPU filters — updates Projector live.")
+                        .size(11.0)
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("📷")
+                        .on_hover_text("Save Preview Screenshot (with live filters)")
+                        .clicked()
+                    {
+                        runtime.request_screenshot(output_dir.clone());
+                    }
+                    ui.menu_button("🖥 Projector", |ui| {
+                        ui.set_min_width(210.0);
+                        if ui.button("New window (live beside Filters)").clicked() {
+                            notifier.open_projector(ProjectorTarget::Windowed);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        for m in enumerate_monitors() {
+                            let lbl = format!(
+                                "{}: {}x{} @ {},{}",
+                                m.friendly_name, m.width, m.height, m.x, m.y
+                            );
+                            if ui.button(lbl).clicked() {
+                                notifier.open_projector(ProjectorTarget::Monitor {
+                                    name: m.friendly_name,
+                                    x: m.x,
+                                    y: m.y,
+                                    width: m.width,
+                                    height: m.height,
+                                });
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                });
+            });
+            ui.add_space(6.0);
+
+            // --- 1. SHARPEN FILTER ---
+            egui::Frame::new()
+                .fill(theme::BG_CARD)
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(
+                                &mut src.filters.sharpen.enabled,
+                                RichText::new("Sharpen (Contrast Adaptive)").strong(),
+                            )
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Reset").clicked() {
+                                src.filters.sharpen = SharpenFilter {
+                                    enabled: src.filters.sharpen.enabled,
+                                    ..Default::default()
+                                };
+                                dirty = true;
+                            }
+                        });
+                    });
+
+                    ui.add_enabled_ui(src.filters.sharpen.enabled, |ui| {
+                        dirty |= filter_slider(
+                            ui,
+                            &mut src.filters.sharpen.sharpness,
+                            0.0..=1.0,
+                            "Sharpness",
+                            0.15,
+                            2,
+                            None,
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Presets:").size(11.0).color(theme::TEXT_MUTED));
+                            for (lbl, val) in [("Subtle", 0.10), ("Crisp", 0.22), ("Strong", 0.45)] {
+                                if ui.small_button(lbl).clicked() {
+                                    src.filters.sharpen.sharpness = val;
+                                    dirty = true;
+                                }
+                            }
+                        });
+                    });
+                });
+
+            ui.add_space(8.0);
+
+            // --- 2. COLOR CORRECTION FILTER ---
+            egui::Frame::new()
+                .fill(theme::BG_CARD)
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(
+                                &mut src.filters.color_correction.enabled,
+                                RichText::new("Color Correction").strong(),
+                            )
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Reset").clicked() {
+                                src.filters.color_correction = ColorCorrectionFilter {
+                                    enabled: src.filters.color_correction.enabled,
+                                    ..Default::default()
+                                };
+                                dirty = true;
+                            }
+                        });
+                    });
+
+                    let cc = &mut src.filters.color_correction;
+                    ui.add_enabled_ui(cc.enabled, |ui| {
+                        dirty |= filter_slider(ui, &mut cc.gamma, -3.0..=3.0, "Gamma", 0.0, 2, None);
+                        dirty |= filter_slider(ui, &mut cc.contrast, -2.0..=2.0, "Contrast", 0.0, 2, None);
+                        dirty |= filter_slider(ui, &mut cc.brightness, -1.0..=1.0, "Brightness", 0.0, 2, None);
+                        dirty |= filter_slider(ui, &mut cc.saturation, -1.0..=5.0, "Saturation", 0.0, 2, None);
+                        dirty |= filter_slider(ui, &mut cc.hue_shift, -180.0..=180.0, "Hue Shift", 0.0, 0, Some("°"));
+                        dirty |= filter_slider(ui, &mut cc.opacity, 0.0..=1.0, "Opacity", 1.0, 2, None);
+
+                        ui.horizontal(|ui| {
+                            ui.label("Color Multiply:");
+                            let mut rgb = [
+                                (cc.color_multiply[0] * 255.0) as u8,
+                                (cc.color_multiply[1] * 255.0) as u8,
+                                (cc.color_multiply[2] * 255.0) as u8,
+                            ];
+                            let mut c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                            if ui.color_edit_button_srgba(&mut c).changed() {
+                                rgb = [c.r(), c.g(), c.b()];
+                                cc.color_multiply = [
+                                    rgb[0] as f32 / 255.0,
+                                    rgb[1] as f32 / 255.0,
+                                    rgb[2] as f32 / 255.0,
+                                ];
+                                dirty = true;
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Presets:").size(11.0).color(theme::TEXT_MUTED));
+                            if ui.small_button("Vibrant").clicked() {
+                                cc.gamma = 0.05;
+                                cc.contrast = 0.08;
+                                cc.brightness = 0.0;
+                                cc.saturation = 0.25;
+                                cc.hue_shift = 0.0;
+                                dirty = true;
+                            }
+                            if ui.small_button("Cinematic").clicked() {
+                                cc.gamma = -0.10;
+                                cc.contrast = 0.16;
+                                cc.brightness = -0.02;
+                                cc.saturation = 0.10;
+                                cc.hue_shift = 0.0;
+                                dirty = true;
+                            }
+                            if ui.small_button("B&W").clicked() {
+                                cc.saturation = -1.0;
+                                dirty = true;
+                            }
+                        });
+                    });
+                });
+
+            ui.add_space(8.0);
+
+            // --- 3. CROP & TRANSFORM ---
+            egui::Frame::new()
+                .fill(theme::BG_CARD)
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Transform & Crop").strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Fit to Canvas").clicked() {
+                                src.transform = SourceTransform::full_canvas(canvas_w, canvas_h);
+                                dirty = true;
+                            }
+                        });
+                    });
+
+                    let t = &mut src.transform;
+                    ui.horizontal(|ui| {
+                        ui.label("X:");
+                        dirty |= ui.add(egui::DragValue::new(&mut t.x).speed(2.0)).changed();
+                        ui.label("Y:");
+                        dirty |= ui.add(egui::DragValue::new(&mut t.y).speed(2.0)).changed();
+                        ui.label("W:");
+                        dirty |= ui
+                            .add(egui::DragValue::new(&mut t.width).range(32.0..=7680.0).speed(2.0))
+                            .changed();
+                        ui.label("H:");
+                        dirty |= ui
+                            .add(egui::DragValue::new(&mut t.height).range(32.0..=4320.0).speed(2.0))
+                            .changed();
+                    });
+
+                    dirty |= ui
+                        .add(egui::Slider::new(&mut t.crop_left, 0.0..=0.45).text("Crop Left"))
+                        .changed();
+                    dirty |= ui
+                        .add(egui::Slider::new(&mut t.crop_right, 0.0..=0.45).text("Crop Right"))
+                        .changed();
+                    dirty |= ui
+                        .add(egui::Slider::new(&mut t.crop_top, 0.0..=0.45).text("Crop Top"))
+                        .changed();
+                    dirty |= ui
+                        .add(egui::Slider::new(&mut t.crop_bottom, 0.0..=0.45).text("Crop Bottom"))
+                        .changed();
+                });
+        });
+
+    if !keep_open {
+        *target_source_id = None;
+    }
+
+    dirty
+}

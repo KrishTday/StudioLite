@@ -1,0 +1,558 @@
+use crate::config::ContainerFormat;
+use crate::state::SharedRuntime;
+use anyhow::{anyhow, Context, Result};
+use chrono::Local;
+use parking_lot::Mutex;
+use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::thread;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Zero-copy shared GOP fragment (moof + mdat kept separate to avoid multi-MB reallocations,
+/// wrapped in Arc so Save Replay snapshots in microseconds with 0 bytes copied).
+#[derive(Clone)]
+pub struct ReplayFragment {
+    pub moof: Arc<Vec<u8>>,
+    pub mdat: Arc<Vec<u8>>,
+    pub duration_secs: f32,
+}
+
+impl ReplayFragment {
+    pub fn byte_len(&self) -> u64 {
+        (self.moof.len() + self.mdat.len()) as u64
+    }
+}
+
+struct ActiveRecordingFile {
+    part_path: PathBuf,
+    final_path: PathBuf,
+    writer: BufWriter<File>,
+    init_written: bool,
+    bytes_written: u64,
+    pending_stop: bool,
+    container: ContainerFormat,
+    track_titles: Vec<String>,
+}
+
+pub struct Fmp4StreamHub {
+    pub init_segment: Vec<u8>,
+    pub replay_enabled: bool,
+    pub replay_max_secs: f32,
+    pub replay_max_bytes: u64,
+    pub replay_fragments: VecDeque<ReplayFragment>,
+    pub replay_total_secs: f32,
+    pub replay_total_bytes: u64,
+    /// Small 2-buffer pool of evicted `mdat` allocations recycled back to `run_fmp4_reader`
+    /// (eliminates ~27 GB/hr VirtualAlloc/VirtualFree & millions of kernel page faults while gaming!).
+    mdat_pool: Vec<Vec<u8>>,
+    recording: Option<ActiveRecordingFile>,
+}
+
+impl Fmp4StreamHub {
+    pub fn new(replay_enabled: bool, replay_max_secs: u32, replay_max_mb: u32) -> Self {
+        Self {
+            init_segment: Vec::new(),
+            replay_enabled,
+            replay_max_secs: replay_max_secs as f32,
+            replay_max_bytes: (replay_max_mb as u64) * 1024 * 1024,
+            replay_fragments: VecDeque::new(),
+            replay_total_secs: 0.0,
+            replay_total_bytes: 0,
+            mdat_pool: Vec::with_capacity(2),
+            recording: None,
+        }
+    }
+
+    fn take_recycled_mdat(&mut self) -> Option<Vec<u8>> {
+        self.mdat_pool.pop()
+    }
+
+    fn recycle_mdat(&mut self, mut buf: Vec<u8>) {
+        // Keep up to 2 moderate buffers (<= 64 MB) so steady-state replay eviction hits 0 page faults
+        if self.mdat_pool.len() < 2 && buf.capacity() <= 64 * 1024 * 1024 {
+            buf.clear();
+            self.mdat_pool.push(buf);
+        }
+    }
+
+    pub fn update_replay_limits(&mut self, enabled: bool, max_secs: u32, max_mb: u32) {
+        self.replay_enabled = enabled;
+        self.replay_max_secs = max_secs as f32;
+        self.replay_max_bytes = (max_mb as u64) * 1024 * 1024;
+        if !enabled {
+            self.replay_fragments.clear();
+            self.replay_total_secs = 0.0;
+            self.replay_total_bytes = 0;
+            self.mdat_pool.clear();
+        } else {
+            self.evict_old_fragments();
+        }
+    }
+
+    pub fn start_recording_sink(
+        &mut self,
+        output_dir: &str,
+        container: ContainerFormat,
+        track_titles: Vec<String>,
+    ) -> Result<PathBuf> {
+        fs::create_dir_all(output_dir)
+            .with_context(|| format!("Failed to create output directory '{}'", output_dir))?;
+
+        let stamp = Local::now().format("%Y-%m-%d_%H-%M-%S");
+        let final_path = PathBuf::from(output_dir)
+            .join(format!("Recording_{}.{}", stamp, container.extension()));
+        let part_path = PathBuf::from(output_dir).join(format!(".Recording_{}.fmp4.part", stamp));
+
+        let file = File::create(&part_path)
+            .with_context(|| format!("Failed to create recording file {:?}", part_path))?;
+
+        let mut rec = ActiveRecordingFile {
+            part_path,
+            final_path: final_path.clone(),
+            // 64 KB buffer holds headers/moof while Rust's BufWriter bypasses buffer copy for multi-MB mdat!
+            writer: BufWriter::with_capacity(64 * 1024, file),
+            init_written: false,
+            bytes_written: 0,
+            pending_stop: false,
+            container,
+            track_titles,
+        };
+
+        if !self.init_segment.is_empty() {
+            rec.writer.write_all(&self.init_segment)?;
+            rec.init_written = true;
+            rec.bytes_written += self.init_segment.len() as u64;
+        }
+
+        self.recording = Some(rec);
+        Ok(final_path)
+    }
+
+    pub fn request_stop_recording(&mut self) {
+        if let Some(ref mut rec) = self.recording {
+            rec.pending_stop = true;
+        }
+    }
+
+    pub fn finalize_recording_now(&mut self, runtime: &Arc<SharedRuntime>) {
+        if let Some(rec) = self.recording.take() {
+            finish_and_remux_recording(rec, runtime.clone());
+        }
+    }
+
+    /// Zero-copy snapshot of the Replay Buffer (only clones tiny Arc pointers, never video bytes).
+    pub fn snapshot_replay(&self) -> Result<(Vec<u8>, Vec<ReplayFragment>, f32)> {
+        if self.init_segment.is_empty() || self.replay_fragments.is_empty() {
+            return Err(anyhow!(
+                "Replay buffer has no encoded GOP yet — wait a couple seconds after starting"
+            ));
+        }
+        let init = self.init_segment.clone();
+        let frags: Vec<ReplayFragment> = self.replay_fragments.iter().cloned().collect();
+        Ok((init, frags, self.replay_total_secs))
+    }
+
+    fn push_init_box(&mut self, data: &[u8]) {
+        self.init_segment.extend_from_slice(data);
+    }
+
+    fn push_fragment(
+        &mut self,
+        moof: Vec<u8>,
+        mdat: Vec<u8>,
+        gop_secs: f32,
+        runtime: &Arc<SharedRuntime>,
+    ) {
+        let frag_len = (moof.len() + mdat.len()) as u64;
+
+        // 1. Tee to active crash-safe recording sink if enabled
+        let mut finish_rec: Option<ActiveRecordingFile> = None;
+        let mut rec_bytes_opt: Option<u64> = None;
+        if let Some(ref mut rec) = self.recording {
+            if !rec.init_written && !self.init_segment.is_empty() {
+                if rec.writer.write_all(&self.init_segment).is_ok() {
+                    rec.init_written = true;
+                    rec.bytes_written += self.init_segment.len() as u64;
+                }
+            }
+            if rec.init_written {
+                if rec.writer.write_all(&moof).is_ok() && rec.writer.write_all(&mdat).is_ok() {
+                    rec.bytes_written += frag_len;
+                    let _ = rec.writer.flush();
+                }
+            }
+            rec_bytes_opt = Some(rec.bytes_written);
+            if rec.pending_stop {
+                finish_rec = self.recording.take();
+            }
+        }
+
+        if let Some(rec) = finish_rec {
+            finish_and_remux_recording(rec, runtime.clone());
+        }
+
+        // 2. Push into in-memory circular Replay Buffer if enabled (zero-copy move into Arc),
+        //    or recycle the mdat buffer directly when recording without Replay Buffer!
+        if self.replay_enabled {
+            self.replay_total_bytes += frag_len;
+            self.replay_total_secs += gop_secs;
+            self.replay_fragments.push_back(ReplayFragment {
+                moof: Arc::new(moof),
+                mdat: Arc::new(mdat),
+                duration_secs: gop_secs,
+            });
+            self.evict_old_fragments();
+        } else {
+            self.recycle_mdat(mdat);
+        }
+
+        // 3. Update live telemetry in a single write lock
+        let mut stats = runtime.stats.write();
+        if let Some(bytes) = rec_bytes_opt {
+            stats.recording_bytes_written = bytes;
+        }
+        stats.encoded_bitrate_kbps = ((frag_len as f32) * 8.0) / gop_secs.max(0.1) / 1000.0;
+        stats.replay_buffered_secs = self.replay_total_secs;
+        stats.replay_buffered_bytes = self.replay_total_bytes;
+    }
+
+    fn evict_old_fragments(&mut self) {
+        while self.replay_fragments.len() > 1
+            && (self.replay_total_secs > self.replay_max_secs + 1.0
+                || self.replay_total_bytes > self.replay_max_bytes)
+        {
+            if let Some(old) = self.replay_fragments.pop_front() {
+                self.replay_total_bytes = self.replay_total_bytes.saturating_sub(old.byte_len());
+                self.replay_total_secs = (self.replay_total_secs - old.duration_secs).max(0.0);
+                // If no Save Replay thread holds a snapshot ref, recycle the already-paged Vec<u8>!
+                if let Ok(mdat_buf) = Arc::try_unwrap(old.mdat) {
+                    self.recycle_mdat(mdat_buf);
+                }
+            }
+        }
+    }
+}
+
+/// Reads an ISO BMFF / fragmented MP4 byte stream from FFmpeg stdout with buffered I/O
+/// and dispatches `ftyp`/`moov` init boxes and `(moof, mdat)` GOP fragments into `Fmp4StreamHub`.
+pub fn run_fmp4_reader<R: Read>(
+    reader: R,
+    hub: Arc<Mutex<Fmp4StreamHub>>,
+    gop_secs: f32,
+    runtime: Arc<SharedRuntime>,
+) {
+    let mut buffered = BufReader::with_capacity(256 * 1024, reader);
+    let mut pending_moof: Option<Vec<u8>> = None;
+
+    while let Some((box_type, box_bytes)) = read_next_mp4_box(&mut buffered, &hub) {
+        match &box_type {
+            b"ftyp" | b"moov" => {
+                hub.lock().push_init_box(&box_bytes);
+            }
+            b"moof" => {
+                pending_moof = Some(box_bytes);
+            }
+            b"mdat" => {
+                if let Some(moof) = pending_moof.take() {
+                    hub.lock().push_fragment(moof, box_bytes, gop_secs, &runtime);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut guard = hub.lock();
+    guard.mdat_pool.clear();
+    guard.finalize_recording_now(&runtime);
+}
+
+fn read_next_mp4_box<R: Read>(
+    reader: &mut R,
+    hub: &Arc<Mutex<Fmp4StreamHub>>,
+) -> Option<([u8; 4], Vec<u8>)> {
+    let mut header = [0u8; 8];
+    if reader.read_exact(&mut header).is_err() {
+        return None;
+    }
+    let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let box_type = [header[4], header[5], header[6], header[7]];
+    let is_mdat = &box_type == b"mdat";
+
+    let alloc_box = |cap: usize| -> Vec<u8> {
+        if is_mdat {
+            if let Some(mut recycled) = hub.lock().take_recycled_mdat() {
+                recycled.clear();
+                if recycled.capacity() < cap {
+                    recycled.reserve(cap);
+                }
+                return recycled;
+            }
+        }
+        Vec::with_capacity(cap)
+    };
+
+    let (total_size, mut buf) = if size32 == 1 {
+        let mut ext = [0u8; 8];
+        if reader.read_exact(&mut ext).is_err() {
+            return None;
+        }
+        let size64 = u64::from_be_bytes(ext) as usize;
+        if size64 < 16 || size64 > 512 * 1024 * 1024 {
+            return None;
+        }
+        let mut b = alloc_box(size64);
+        b.extend_from_slice(&header);
+        b.extend_from_slice(&ext);
+        (size64, b)
+    } else if size32 >= 8 {
+        let sz = size32 as usize;
+        if sz > 512 * 1024 * 1024 {
+            return None;
+        }
+        let mut b = alloc_box(sz);
+        b.extend_from_slice(&header);
+        (sz, b)
+    } else {
+        return None;
+    };
+
+    let old_len = buf.len();
+    // Avoid zero-filling multi-MB GOP boxes right before read_exact overwrites every byte
+    unsafe {
+        buf.set_len(total_size);
+    }
+    if reader.read_exact(&mut buf[old_len..total_size]).is_err() {
+        return None;
+    }
+
+    Some((box_type, buf))
+}
+
+fn finish_and_remux_recording(rec: ActiveRecordingFile, runtime: Arc<SharedRuntime>) {
+    // Move final disk flush + close off the fMP4 reader thread so Replay Buffer never stalls!
+    thread::Builder::new()
+        .name("kestrel-remux-rec".to_string())
+        .spawn(move || {
+            let mut writer = rec.writer;
+            let _ = writer.flush();
+            drop(writer);
+
+            let part_path = rec.part_path;
+            let final_path = rec.final_path;
+            let container = rec.container;
+            let track_titles = rec.track_titles;
+            let init_written = rec.init_written;
+
+            if !init_written {
+                let _ = fs::remove_file(&part_path);
+                runtime.set_status("Recording stopped before first frame was encoded", true);
+                return;
+            }
+            match remux_file(&part_path, &final_path, container, &track_titles) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&part_path);
+                    let fname = final_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| final_path.display().to_string());
+                    {
+                        let mut stats = runtime.stats.write();
+                        stats.last_saved_file = Some(final_path.display().to_string());
+                        stats.last_status_message = format!("Saved recording: {}", fname);
+                        stats.last_status_is_error = false;
+                    }
+                    runtime.notify_ui_dirty();
+                }
+                Err(e) => {
+                    log::error!("Remux recording failed: {e:#}");
+                    runtime.set_status(
+                        format!(
+                            "Remux failed (raw .part preserved at {}): {}",
+                            part_path.display(),
+                            e
+                        ),
+                        true,
+                    );
+                }
+            }
+        })
+        .ok();
+}
+
+extern "system" {
+    fn MessageBeep(uType: u32) -> i32;
+}
+
+/// Subtle non-blocking Windows notification chime (MB_ICONASTERISK) when a Replay clip saves in-game.
+fn play_replay_saved_chime() {
+    unsafe {
+        let _ = MessageBeep(0x0000_0040);
+    }
+}
+
+pub fn save_replay_snapshot_async(
+    init_segment: Vec<u8>,
+    fragments: Vec<ReplayFragment>,
+    buffered_secs: f32,
+    output_dir: String,
+    container: ContainerFormat,
+    track_titles: Vec<String>,
+    sound_cue_on_save: bool,
+    runtime: Arc<SharedRuntime>,
+) {
+    thread::Builder::new()
+        .name("kestrel-save-replay".to_string())
+        .spawn(move || {
+            if let Err(e) = fs::create_dir_all(&output_dir) {
+                runtime.set_status(format!("Failed to create output folder: {e}"), true);
+                return;
+            }
+
+            let stamp = Local::now().format("%Y-%m-%d_%H-%M-%S");
+            let final_path = PathBuf::from(&output_dir)
+                .join(format!("Replay_{}.{}", stamp, container.extension()));
+
+            match remux_from_memory(
+                &init_segment,
+                &fragments,
+                &final_path,
+                container,
+                &track_titles,
+            ) {
+                Ok(()) => {
+                    if sound_cue_on_save {
+                        play_replay_saved_chime();
+                    }
+                    let fname = final_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| final_path.display().to_string());
+                    {
+                        let mut stats = runtime.stats.write();
+                        stats.last_saved_file = Some(final_path.display().to_string());
+                        stats.last_status_message =
+                            format!("Saved {:.0}s replay: {}", buffered_secs, fname);
+                        stats.last_status_is_error = false;
+                    }
+                    runtime.notify_ui_dirty();
+                }
+                Err(e) => {
+                    log::error!("Replay save failed: {e:#}");
+                    runtime.set_status(format!("Failed to save replay: {e}"), true);
+                }
+            }
+        })
+        .ok();
+}
+
+fn build_remux_args(
+    input: &str,
+    output: &Path,
+    container: ContainerFormat,
+    track_titles: &[String],
+) -> Vec<String> {
+    let mut args = vec![
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-y".to_string(),
+        "-filter_threads".to_string(),
+        "1".to_string(),
+        "-threads".to_string(),
+        "1".to_string(),
+        "-f".to_string(),
+        "mp4".to_string(),
+        "-i".to_string(),
+        input.to_string(),
+        "-map".to_string(),
+        "0".to_string(),
+        "-c".to_string(),
+        "copy".to_string(),
+        "-max_muxing_queue_size".to_string(),
+        "4096".to_string(),
+        "-threads".to_string(),
+        "1".to_string(),
+        "-avoid_negative_ts".to_string(),
+        "make_zero".to_string(),
+    ];
+
+    let tag_key = if container == ContainerFormat::Mp4 {
+        "handler_name"
+    } else {
+        "title"
+    };
+    for (idx, title) in track_titles.iter().enumerate() {
+        args.push(format!("-metadata:s:a:{}", idx));
+        args.push(format!("{}={}", tag_key, title));
+    }
+
+    if container == ContainerFormat::Mp4 {
+        args.push("-movflags".to_string());
+        args.push("+faststart".to_string());
+    }
+
+    args.push(output.to_string_lossy().to_string());
+    args
+}
+
+fn remux_file(
+    input: &Path,
+    output: &Path,
+    container: ContainerFormat,
+    track_titles: &[String],
+) -> Result<()> {
+    let args = build_remux_args(&input.to_string_lossy(), output, container, track_titles);
+    let out = Command::new("ffmpeg")
+        .args(&args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("Failed to launch ffmpeg for remux")?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow!("ffmpeg remux exited with {}: {}", out.status, stderr));
+    }
+    Ok(())
+}
+
+fn remux_from_memory(
+    init_segment: &[u8],
+    fragments: &[ReplayFragment],
+    output: &Path,
+    container: ContainerFormat,
+    track_titles: &[String],
+) -> Result<()> {
+    let args = build_remux_args("pipe:0", output, container, track_titles);
+    let mut child = Command::new("ffmpeg")
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .context("Failed to launch ffmpeg for replay save")?;
+
+    if let Some(stdin) = child.stdin.take() {
+        let mut bw = BufWriter::with_capacity(512 * 1024, stdin);
+        let _ = bw.write_all(init_segment);
+        for frag in fragments {
+            if bw.write_all(&frag.moof).is_err() || bw.write_all(&frag.mdat).is_err() {
+                break;
+            }
+        }
+        let _ = bw.flush();
+    }
+
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow!("ffmpeg replay remux failed: {}", stderr));
+    }
+    Ok(())
+}
