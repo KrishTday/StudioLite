@@ -1,5 +1,8 @@
 use crate::compositor::{shaders, SharedGpuContext};
-use crate::ui::KestrelApp;
+use crate::config::ThemeKind;
+use crate::ui::dcomp_presenter::{DCompPresenter, UI_SURFACE_FORMAT};
+use crate::ui::settings_modal::{SettingsModalState, SettingsTab};
+use crate::ui::{theme, KestrelApp};
 use anyhow::{anyhow, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -19,9 +22,9 @@ use winit::platform::windows::WindowAttributesExtWindows;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Fullscreen, Icon, Theme, Window, WindowAttributes, WindowId, WindowLevel};
 
-pub const MAIN_WINDOW_TITLE: &str = "Kestrel — Lightweight Rust AV1 Studio Recorder";
+pub const MAIN_WINDOW_TITLE: &str = "StudioLite";
 
-const EMBEDDED_ICON_PNG: &[u8] = include_bytes!("../../assets/kestrel_icon_64.png");
+const EMBEDDED_ICON_PNG: &[u8] = include_bytes!("../../assets/studiolite_icon_64.png");
 
 fn load_app_icon() -> Option<Icon> {
     let img = image::load_from_memory(EMBEDDED_ICON_PNG).ok()?.to_rgba8();
@@ -103,6 +106,30 @@ pub enum ProjectorTarget {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuxWindowKind {
+    Settings,
+    About,
+    Filters,
+    AddSource,
+    EditSource,
+    AddAudio,
+}
+
+impl AuxWindowKind {
+    /// `(default_w, default_h, min_w, min_h, resizable)` in logical pixels.
+    fn geometry(self) -> (f64, f64, f64, f64, bool) {
+        match self {
+            Self::Settings => (860.0, 600.0, 600.0, 400.0, true),
+            Self::About => (440.0, 215.0, 440.0, 215.0, false),
+            Self::Filters => (450.0, 560.0, 380.0, 380.0, true),
+            Self::AddSource => (480.0, 410.0, 420.0, 340.0, true),
+            Self::EditSource => (490.0, 435.0, 430.0, 360.0, true),
+            Self::AddAudio => (460.0, 390.0, 400.0, 320.0, true),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum HostEvent {
     /// A new GPU-composited preview frame is ready in VRAM — replay cached UI mesh without re-running egui!
@@ -111,6 +138,12 @@ pub enum HostEvent {
     UiDirty,
     /// Open (or retarget) the zero-copy DX12 Preview Projector window.
     OpenProjector(ProjectorTarget),
+    /// Open (or focus) the detachable native OS StudioLite Settings window.
+    OpenSettings(Option<SettingsTab>),
+    /// Open (or focus) any detachable native OS dialog window (About, Filters, Add Source, Properties, Add Audio).
+    OpenAuxWindow(AuxWindowKind),
+    /// Cleanly exit the application (triggered by File -> Exit).
+    RequestExit,
 }
 
 /// Lock-free coalescing event notifier so background threads never flood the Win32 message queue.
@@ -144,6 +177,18 @@ impl HostNotifier {
 
     pub fn open_projector(&self, target: ProjectorTarget) {
         let _ = self.proxy.send_event(HostEvent::OpenProjector(target));
+    }
+
+    pub fn open_settings(&self, tab: Option<SettingsTab>) {
+        let _ = self.proxy.send_event(HostEvent::OpenSettings(tab));
+    }
+
+    pub fn open_aux_window(&self, kind: AuxWindowKind) {
+        let _ = self.proxy.send_event(HostEvent::OpenAuxWindow(kind));
+    }
+
+    pub fn request_exit(&self) {
+        let _ = self.proxy.send_event(HostEvent::RequestExit);
     }
 }
 
@@ -186,17 +231,38 @@ impl ProjectorState {
             "Windowed"
         };
         self.window.set_title(&format!(
-            "Kestrel — Preview Projector ({mode}{pin}{cap})  [Esc: Close • F11: Fullscreen • T: On Top • H: Hide from Capture]"
+            "StudioLite — Preview Projector ({mode}{pin}{cap})  [Esc: Close • F11: Fullscreen • T: On Top • H: Hide from Capture]"
         ));
     }
 }
 
-/// Owns the DX12 surface, shared GPU device, and egui renderer.
-/// Drop order is strictly enforced: renderer -> surface -> queue -> device -> adapter -> instance -> window.
+/// Detachable native OS auxiliary window (`Settings`, `About`, `Filters`, `AddSource`,
+/// `EditSource`, `AddAudio`) powered by DirectComposition DX12 (VRR-lock-free, draggable anywhere
+/// across monitors, 0% idle CPU/GPU, drops all resources immediately when closed).
+struct AuxWindowState {
+    kind: AuxWindowKind,
+    window_id: WindowId,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    renderer: egui_wgpu::Renderer,
+    presenter: DCompPresenter,
+    dirty: bool,
+    hover_dirty: bool,
+    pending_cursor_event: Option<WindowEvent>,
+    redraw_in_flight: bool,
+    redraw_requested_at: Option<Instant>,
+    last_draw: Instant,
+    egui_repaint_at: Option<Instant>,
+    applied_theme: ThemeKind,
+    // Keep window LAST so `presenter` drops before HWND!
+    window: Arc<Window>,
+}
+
+/// Owns the DirectComposition DX12 presenter, shared GPU device, and egui renderer.
+/// Drop order is strictly enforced: renderer -> presenter -> queue -> device -> adapter -> instance -> window.
 struct GpuSurfaceState {
     renderer: Arc<egui::mutex::RwLock<egui_wgpu::Renderer>>,
-    surface: wgpu::Surface<'static>,
-    surface_config: wgpu::SurfaceConfiguration,
+    presenter: DCompPresenter,
     queue: wgpu::Queue,
     device: wgpu::Device,
     adapter: wgpu::Adapter,
@@ -210,14 +276,16 @@ impl Drop for GpuSurfaceState {
     }
 }
 
-/// Custom zero-spin DX12 window host for Kestrel:
+/// Custom zero-spin DX12 window host for StudioLite:
 /// - Never enters `ControlFlow::Poll` (fixes eframe 0.31's 100%-core busy spin on mouse/repaint events).
-/// - Coalesces 500–8000 Hz gaming-mouse `CursorMoved` events in O(1) and caps hover UI passes at 30 Hz (60 Hz while dragging).
+/// - Coalesces 500–8000 Hz gaming-mouse `CursorMoved` events in O(1) at the monitor's native refresh rate (e.g. 144/240 Hz).
 /// - Replays cached `egui_wgpu` GPU meshes at full 60 FPS when only the live video preview updates (0 egui CPU work!).
 struct KestrelHost {
     app: Option<KestrelApp>,
     gpu: Option<GpuSurfaceState>,
     projector: Option<ProjectorState>,
+    aux_windows: Vec<AuxWindowState>,
+    settings_modal_state: SettingsModalState,
     egui_ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
     notifier: HostNotifier,
@@ -230,10 +298,10 @@ struct KestrelHost {
     hover_dirty: bool,
     preview_dirty: bool,
     pending_cursor_event: Option<WindowEvent>,
-    pressed_buttons: u8,
     is_minimized: bool,
     is_occluded: bool,
     is_focused: bool,
+    monitor_refresh_hz: f64,
     redraw_in_flight: bool,
     redraw_requested_at: Option<Instant>,
     last_telemetry_seq: u64,
@@ -253,6 +321,8 @@ impl KestrelHost {
             app: None,
             gpu: None,
             projector: None,
+            aux_windows: Vec::new(),
+            settings_modal_state: SettingsModalState::default(),
             egui_ctx: egui::Context::default(),
             egui_state: None,
             notifier,
@@ -266,10 +336,10 @@ impl KestrelHost {
             hover_dirty: false,
             preview_dirty: false,
             pending_cursor_event: None,
-            pressed_buttons: 0,
             is_minimized: false,
             is_occluded: false,
             is_focused: true,
+            monitor_refresh_hz: 144.0,
             redraw_in_flight: false,
             redraw_requested_at: None,
             last_telemetry_seq: 0,
@@ -305,19 +375,16 @@ impl KestrelHost {
             ..Default::default()
         });
 
-        let surface = instance
-            .create_surface(window.clone())
-            .map_err(|e| anyhow!("Failed to create DX12 surface: {e}"))?;
-
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
+            compatible_surface: None,
             force_fallback_adapter: false,
         }))
         .ok_or_else(|| anyhow!("No compatible DX12 GPU adapter found"))?;
 
         let info = adapter.get_info();
         let adapter_name = format!("{} ({:?})", info.name, info.backend);
+        let adapter_vendor = info.vendor;
 
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
@@ -330,39 +397,26 @@ impl KestrelHost {
         ))
         .map_err(|e| anyhow!("Failed to create DX12 device: {e}"))?;
 
-        let caps = surface.get_capabilities(&adapter);
-        let surface_format = egui_wgpu::preferred_framebuffer_format(&caps.formats)
-            .map_err(|e| anyhow!("No compatible swapchain format: {e}"))?;
-        let alpha_mode = caps
-            .alpha_modes
-            .first()
-            .copied()
-            .unwrap_or(wgpu::CompositeAlphaMode::Auto);
-        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
-            wgpu::PresentMode::Fifo
-        } else {
-            caps.present_modes
-                .first()
-                .copied()
-                .unwrap_or(wgpu::PresentMode::Fifo)
-        };
+        self.monitor_refresh_hz = window
+            .current_monitor()
+            .and_then(|m| m.refresh_rate_millihertz())
+            .map(|mhz| ((mhz as f64) / 1000.0).clamp(60.0, 360.0))
+            .unwrap_or(144.0);
 
-        let size = window.inner_size();
-        let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: surface_format,
-            width: size.width.max(1),
-            height: size.height.max(1),
-            present_mode,
-            desired_maximum_frame_latency: 2,
-            alpha_mode,
-            view_formats: vec![],
+        let RawWindowHandle::Win32(win32_handle) = window
+            .window_handle()
+            .map_err(|e| anyhow!("Failed to get main window handle: {e}"))?
+            .as_raw()
+        else {
+            return Err(anyhow!("Expected Win32 HWND for DirectComposition presenter"));
         };
-        surface.configure(&device, &surface_config);
+        let hwnd = HWND(win32_handle.hwnd.get() as *mut _);
+        let size = window.inner_size();
+        let presenter = DCompPresenter::new(hwnd, &device, size.width, size.height)?;
 
         let renderer = Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
             &device,
-            surface_format,
+            UI_SURFACE_FORMAT,
             None,
             1,
             false,
@@ -380,6 +434,7 @@ impl KestrelHost {
 
         let shared_gpu = SharedGpuContext {
             adapter_name,
+            adapter_vendor,
             device: device.clone(),
             queue: queue.clone(),
             renderer: renderer.clone(),
@@ -389,8 +444,7 @@ impl KestrelHost {
 
         self.gpu = Some(GpuSurfaceState {
             renderer,
-            surface,
-            surface_config,
+            presenter,
             queue,
             device,
             adapter,
@@ -415,7 +469,9 @@ impl KestrelHost {
     fn sync_ui_visibility(&self) {
         let visible = !self.is_minimized && !self.is_occluded;
         if let Some(ref app) = self.app {
-            app.runtime().ui_visible.store(visible, Ordering::Relaxed);
+            let rt = app.runtime();
+            rt.set_ui_visible(visible);
+            rt.set_ui_focused(self.is_focused);
         }
     }
 
@@ -433,7 +489,7 @@ impl KestrelHost {
                 Duration::from_millis(2000)
             }
         } else if active {
-            Duration::from_millis(100) // 10 Hz smooth VU meters & recording clock when focused
+            Duration::from_millis(33) // 30 Hz smooth VU meters & recording clock when focused
         } else {
             Duration::from_millis(500) // 2 Hz idle FPS readout when focused
         }
@@ -451,7 +507,7 @@ impl KestrelHost {
         let (attrs, is_fullscreen, mon_target) = match target {
             ProjectorTarget::Windowed => (
                 WindowAttributes::default()
-                    .with_title("Kestrel — Preview Projector (Windowed)")
+                    .with_title("StudioLite — Preview Projector (Windowed)")
                     .with_inner_size(LogicalSize::new(960.0_f64, 540.0_f64))
                     .with_min_inner_size(LogicalSize::new(320.0_f64, 180.0_f64))
                     .with_theme(Some(Theme::Dark))
@@ -473,7 +529,7 @@ impl KestrelHost {
                     pos.x == x && pos.y == y
                 });
                 let mut a = WindowAttributes::default()
-                    .with_title(format!("Kestrel — Preview Projector ({})", name))
+                    .with_title(format!("StudioLite — Preview Projector ({})", name))
                     .with_decorations(false)
                     .with_position(PhysicalPosition::new(x, y))
                     .with_inner_size(PhysicalSize::new(
@@ -519,10 +575,13 @@ impl KestrelHost {
         };
 
         let caps = surface.get_capabilities(&gpu.adapter);
-        let surface_format = if caps.formats.contains(&wgpu::TextureFormat::Bgra8UnormSrgb) {
-            wgpu::TextureFormat::Bgra8UnormSrgb
+        let surface_format = if caps.formats.contains(&UI_SURFACE_FORMAT) {
+            UI_SURFACE_FORMAT
         } else {
-            gpu.surface_config.format
+            caps.formats
+                .first()
+                .copied()
+                .unwrap_or(UI_SURFACE_FORMAT)
         };
         let alpha_mode = caps
             .alpha_modes
@@ -671,7 +730,7 @@ impl KestrelHost {
         self.projector = Some(proj);
 
         if let Some(ref app) = self.app {
-            app.runtime().projector_open.store(true, Ordering::Relaxed);
+            app.runtime().set_projector_open(true);
             app.runtime().set_status(
                 "Preview Projector open (Esc: Close • F11: Fullscreen • T: On Top • H: Hide from Capture)",
                 false,
@@ -686,7 +745,7 @@ impl KestrelHost {
             }
             self.projector = None;
             if let Some(ref app) = self.app {
-                app.runtime().projector_open.store(false, Ordering::Relaxed);
+                app.runtime().set_projector_open(false);
             }
         }
     }
@@ -863,12 +922,329 @@ impl KestrelHost {
         proj.last_present = Instant::now();
     }
 
+    fn open_aux_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        kind: AuxWindowKind,
+        settings_tab_opt: Option<SettingsTab>,
+    ) {
+        if kind == AuxWindowKind::Settings {
+            if let Some(tab) = settings_tab_opt {
+                self.settings_modal_state.set_tab(tab);
+            }
+        }
+
+        let title = self
+            .app
+            .as_ref()
+            .map(|a| a.aux_window_title(kind))
+            .unwrap_or_else(|| "StudioLite".to_string());
+
+        // If already open, update title, restore/focus, and mark dirty (no duplicates!)
+        if let Some(aw) = self.aux_windows.iter_mut().find(|w| w.kind == kind) {
+            aw.window.set_title(&title);
+            aw.window.set_minimized(false);
+            aw.window.focus_window();
+            aw.dirty = true;
+            return;
+        }
+
+        let Some(ref gpu) = self.gpu else {
+            return;
+        };
+
+        let (def_w, def_h, min_w, min_h, resizable) = kind.geometry();
+        let app_icon = self.app_icon.clone();
+        let mut attrs = WindowAttributes::default()
+            .with_title(title)
+            .with_inner_size(LogicalSize::new(def_w, def_h))
+            .with_min_inner_size(LogicalSize::new(min_w, min_h))
+            .with_resizable(resizable)
+            .with_theme(Some(Theme::Dark))
+            .with_window_icon(app_icon.clone())
+            .with_taskbar_icon(app_icon);
+
+        // Center over the main StudioLite window on initial open
+        if let Ok(main_pos) = gpu.window.outer_position() {
+            let main_sz = gpu.window.outer_size();
+            let scale = gpu.window.scale_factor();
+            let win_w = (def_w * scale) as i32;
+            let win_h = (def_h * scale) as i32;
+            let x = main_pos.x + ((main_sz.width as i32 - win_w) / 2);
+            let y = main_pos.y + ((main_sz.height as i32 - win_h) / 2);
+            attrs = attrs.with_position(PhysicalPosition::new(x, y));
+        }
+
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                log::warn!("Failed to create auxiliary StudioLite window ({kind:?}): {e}");
+                return;
+            }
+        };
+
+        let hwnd = match window.window_handle() {
+            Ok(wh) => match wh.as_raw() {
+                RawWindowHandle::Win32(h) => HWND(h.hwnd.get() as *mut std::ffi::c_void),
+                _ => {
+                    log::warn!("Expected Win32 HWND for DirectComposition auxiliary window");
+                    return;
+                }
+            },
+            Err(e) => {
+                log::warn!("Failed to get auxiliary window handle: {e}");
+                return;
+            }
+        };
+
+        let phys = window.inner_size();
+        let presenter = match DCompPresenter::new(
+            hwnd,
+            &gpu.device,
+            phys.width.max(1),
+            phys.height.max(1),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                log::warn!("Failed to create DirectComposition presenter for {kind:?}: {e:#}");
+                return;
+            }
+        };
+
+        let egui_ctx = egui::Context::default();
+        let cur_theme = theme::current_theme();
+        theme::apply_studio_theme(&egui_ctx, cur_theme);
+        egui_ctx.tessellation_options_mut(|o| {
+            o.feathering = false;
+        });
+
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            Some(Theme::Dark),
+            Some(gpu.device.limits().max_texture_dimension_2d as usize),
+        );
+        let renderer = egui_wgpu::Renderer::new(&gpu.device, UI_SURFACE_FORMAT, None, 1, false);
+
+        let window_id = window.id();
+        let now = Instant::now();
+        window.request_redraw();
+        self.aux_windows.push(AuxWindowState {
+            kind,
+            window_id,
+            egui_ctx,
+            egui_state,
+            renderer,
+            presenter,
+            dirty: true,
+            hover_dirty: false,
+            pending_cursor_event: None,
+            redraw_in_flight: true,
+            redraw_requested_at: Some(now),
+            last_draw: now - Duration::from_secs(1),
+            egui_repaint_at: None,
+            applied_theme: cur_theme,
+            window,
+        });
+    }
+
+    fn close_aux_window(&mut self, window_id: WindowId) {
+        if let Some(pos) = self.aux_windows.iter().position(|w| w.window_id == window_id) {
+            let aw = self.aux_windows.remove(pos);
+            if let Some(ref mut app) = self.app {
+                app.on_aux_window_closed(aw.kind);
+            }
+            if let Some(ref gpu) = self.gpu {
+                gpu.device.poll(wgpu::Maintain::Wait);
+            }
+            drop(aw);
+            self.ui_dirty = true;
+        }
+    }
+
+    fn close_all_aux_windows(&mut self) {
+        if !self.aux_windows.is_empty() {
+            if let Some(ref mut app) = self.app {
+                for aw in &self.aux_windows {
+                    app.on_aux_window_closed(aw.kind);
+                }
+            }
+            if let Some(ref gpu) = self.gpu {
+                gpu.device.poll(wgpu::Maintain::Wait);
+            }
+            self.aux_windows.clear();
+        }
+    }
+
+    fn render_aux_window(&mut self, window_id: WindowId) {
+        let now = Instant::now();
+        let mut close_now = false;
+        let mut theme_changed_to: Option<ThemeKind> = None;
+        let mut main_ui_dirty = false;
+
+        let Some(idx) = self.aux_windows.iter().position(|w| w.window_id == window_id) else {
+            return;
+        };
+
+        {
+            let (Some(ref gpu), Some(ref mut app)) = (&self.gpu, &mut self.app) else {
+                return;
+            };
+            let aw = &mut self.aux_windows[idx];
+            if aw.presenter.width() == 0
+                || aw.presenter.height() == 0
+                || aw.window.is_minimized().unwrap_or(false)
+            {
+                return;
+            }
+
+            if let Some(ev) = aw.pending_cursor_event.take() {
+                let _ = aw.egui_state.on_window_event(&aw.window, &ev);
+            }
+
+            let cur_theme = theme::current_theme();
+            if aw.applied_theme != cur_theme {
+                theme::apply_studio_theme(&aw.egui_ctx, cur_theme);
+                aw.applied_theme = cur_theme;
+            }
+
+            let raw_input = aw.egui_state.take_egui_input(&aw.window);
+            let mut dirty_flag = false;
+            let kind = aw.kind;
+            let settings_state = &mut self.settings_modal_state;
+            let full_output = aw.egui_ctx.run(raw_input, |ctx| {
+                let (d, c) = app.render_aux_window(kind, ctx, settings_state);
+                dirty_flag = d;
+                close_now = c;
+            });
+
+            let after_theme = theme::current_theme();
+            if after_theme != aw.applied_theme {
+                aw.applied_theme = after_theme;
+                theme_changed_to = Some(after_theme);
+            }
+            if dirty_flag {
+                main_ui_dirty = true;
+            }
+
+            aw.egui_state
+                .handle_platform_output(&aw.window, full_output.platform_output);
+
+            if !close_now {
+                let bg = theme::bg_deep();
+                let srgb_to_linear = |c: u8| -> f64 {
+                    let v = (c as f64) / 255.0;
+                    if v <= 0.04045 {
+                        v / 12.92
+                    } else {
+                        ((v + 0.055) / 1.055).powf(2.4)
+                    }
+                };
+                let clear_color = wgpu::Color {
+                    r: srgb_to_linear(bg.r()),
+                    g: srgb_to_linear(bg.g()),
+                    b: srgb_to_linear(bg.b()),
+                    a: 1.0,
+                };
+
+                let clipped = aw
+                    .egui_ctx
+                    .tessellate(full_output.shapes, full_output.pixels_per_point);
+                let screen_desc = egui_wgpu::ScreenDescriptor {
+                    size_in_pixels: [aw.presenter.width(), aw.presenter.height()],
+                    pixels_per_point: full_output.pixels_per_point,
+                };
+
+                for (id, delta) in &full_output.textures_delta.set {
+                    aw.renderer
+                        .update_texture(&gpu.device, &gpu.queue, *id, delta);
+                }
+
+                let mut encoder =
+                    gpu.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("studiolite-aux-encoder"),
+                        });
+                let extra_cmds = aw.renderer.update_buffers(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    &clipped,
+                    &screen_desc,
+                );
+                {
+                    let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("studiolite-aux-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: aw.presenter.target_view(),
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(clear_color),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    aw.renderer
+                        .render(&mut rpass.forget_lifetime(), &clipped, &screen_desc);
+                }
+                gpu.queue
+                    .submit(extra_cmds.into_iter().chain(std::iter::once(encoder.finish())));
+
+                for id in &full_output.textures_delta.free {
+                    aw.renderer.free_texture(id);
+                }
+
+                aw.presenter.copy_and_present();
+                aw.dirty = false;
+                aw.hover_dirty = false;
+                aw.last_draw = now;
+
+                let native_frame = Duration::from_secs_f64(1.0 / self.monitor_refresh_hz.max(60.0));
+                aw.egui_repaint_at = full_output
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .and_then(|vo| {
+                        if vo.repaint_delay < Duration::from_secs(60) {
+                            let wait = vo.repaint_delay.max(native_frame);
+                            now.checked_add(wait)
+                        } else {
+                            None
+                        }
+                    });
+            }
+        }
+
+        if let Some(new_theme) = theme_changed_to {
+            theme::apply_studio_theme(&self.egui_ctx, new_theme);
+            for other in &mut self.aux_windows {
+                if other.applied_theme != new_theme {
+                    theme::apply_studio_theme(&other.egui_ctx, new_theme);
+                    other.applied_theme = new_theme;
+                    other.dirty = true;
+                }
+            }
+            self.ui_dirty = true;
+        }
+        if main_ui_dirty {
+            self.ui_dirty = true;
+        }
+        if close_now {
+            self.close_aux_window(window_id);
+        }
+    }
+
     fn shutdown(&mut self) {
         // Strict teardown order:
-        // 1. Close Projector window & drop its DX12 surface FIRST while device is still alive.
+        // 1. Close all auxiliary OS windows & Projector while device is still alive.
         // 2. Drop KestrelApp -> saves config, stops hotkeys, joins engine thread (drains GpuCompositor DX12 caches/fences).
         // 3. Drop cached meshes & egui state.
         // 4. Drop GpuSurfaceState -> waits for GPU idle, drops Renderer -> Surface -> Queue -> Device -> Adapter -> Instance -> Window.
+        self.close_all_aux_windows();
         self.close_projector();
         self.app = None;
         self.cached_primitives.clear();
@@ -880,46 +1256,31 @@ impl KestrelHost {
         if self.is_minimized || self.is_occluded {
             return;
         }
-        let Some(ref mut gpu) = self.gpu else {
-            return;
-        };
-        if gpu.surface_config.width == 0
-            || gpu.surface_config.height == 0
-            || gpu.window.is_minimized().unwrap_or(false)
         {
-            return;
+            let Some(ref gpu) = self.gpu else {
+                return;
+            };
+            if gpu.presenter.width() == 0
+                || gpu.presenter.height() == 0
+                || gpu.window.is_minimized().unwrap_or(false)
+            {
+                return;
+            }
         }
 
-        // Acquire the swapchain frame BEFORE running egui so a transient Outdated/Lost error
-        // never drops input events or font-atlas textures_delta updates.
-        let output_frame = match gpu.surface.get_current_texture() {
-            Ok(frame) => frame,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                let size = gpu.window.inner_size();
-                if size.width > 0 && size.height > 0 {
-                    gpu.surface_config.width = size.width;
-                    gpu.surface_config.height = size.height;
-                    gpu.surface.configure(&gpu.device, &gpu.surface_config);
-                    self.cached_primitives.clear();
-                    self.ui_dirty = true;
-                }
-                return;
-            }
-            Err(wgpu::SurfaceError::Timeout) => return,
-            Err(wgpu::SurfaceError::OutOfMemory) => {
-                log::error!("DX12 swapchain OutOfMemory");
-                return;
-            }
-            Err(e) => {
-                log::warn!("DX12 swapchain acquire warning: {e:?}");
-                return;
+        let bg = crate::ui::theme::bg_deep();
+        let srgb_to_linear = |c: u8| -> f64 {
+            let v = (c as f64) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
             }
         };
-
         let clear_color = wgpu::Color {
-            r: 13.0 / 255.0,
-            g: 15.0 / 255.0,
-            b: 20.0 / 255.0,
+            r: srgb_to_linear(bg.r()),
+            g: srgb_to_linear(bg.g()),
+            b: srgb_to_linear(bg.b()),
             a: 1.0,
         };
 
@@ -946,13 +1307,9 @@ impl KestrelHost {
                 .egui_ctx
                 .tessellate(full_output.shapes, full_output.pixels_per_point);
             let screen_desc = egui_wgpu::ScreenDescriptor {
-                size_in_pixels: [gpu.surface_config.width, gpu.surface_config.height],
+                size_in_pixels: [gpu.presenter.width(), gpu.presenter.height()],
                 pixels_per_point: full_output.pixels_per_point,
             };
-
-            let surface_view = output_frame
-                .texture
-                .create_view(&wgpu::TextureViewDescriptor::default());
 
             {
                 let mut renderer = gpu.renderer.write();
@@ -978,7 +1335,7 @@ impl KestrelHost {
                     let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("kestrel-ui-pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &surface_view,
+                            view: gpu.presenter.target_view(),
                             resolve_target: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(clear_color),
@@ -1004,7 +1361,7 @@ impl KestrelHost {
                 }
             }
 
-            output_frame.present();
+            gpu.presenter.copy_and_present();
 
             self.cached_primitives = clipped_primitives;
             self.cached_screen_desc = screen_desc;
@@ -1014,16 +1371,14 @@ impl KestrelHost {
             self.last_ui_draw = now;
             self.last_present = now;
 
-            // Honor egui's internal animation/tooltip/blink timers (clamped >= 16ms + 5ms timer cushion)
+            // Honor egui's internal animation/tooltip/blink timers at native monitor refresh rate (e.g. 144 Hz)
+            let native_frame = Duration::from_secs_f64(1.0 / self.monitor_refresh_hz.max(60.0));
             self.egui_repaint_at = full_output
                 .viewport_output
                 .get(&egui::ViewportId::ROOT)
                 .and_then(|vo| {
                     if vo.repaint_delay < Duration::from_secs(60) {
-                        let wait = vo
-                            .repaint_delay
-                            .saturating_add(Duration::from_millis(5))
-                            .max(Duration::from_millis(16));
+                        let wait = vo.repaint_delay.max(native_frame);
                         now.checked_add(wait)
                     } else {
                         None
@@ -1033,12 +1388,9 @@ impl KestrelHost {
             // ZERO-CPU PREVIEW-ONLY REPLAY:
             // The live preview texture in VRAM was updated by kestrel-engine.
             // Replay the cached egui GPU meshes in one render pass with ZERO egui CPU work!
-            let Some(ref gpu) = self.gpu else {
+            let Some(ref mut gpu) = self.gpu else {
                 return;
             };
-            let surface_view = output_frame
-                .texture
-                .create_view(&wgpu::TextureViewDescriptor::default());
 
             let mut encoder = gpu
                 .device
@@ -1050,7 +1402,7 @@ impl KestrelHost {
                 let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("kestrel-preview-replay-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &surface_view,
+                        view: gpu.presenter.target_view(),
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(clear_color),
@@ -1069,7 +1421,7 @@ impl KestrelHost {
             }
 
             gpu.queue.submit(std::iter::once(encoder.finish()));
-            output_frame.present();
+            gpu.presenter.copy_and_present();
 
             self.preview_dirty = false;
             self.last_present = now;
@@ -1116,9 +1468,26 @@ impl ApplicationHandler<HostEvent> for KestrelHost {
                 if !self.is_minimized && !self.is_occluded {
                     self.ui_dirty = true;
                 }
+                for aw in &mut self.aux_windows {
+                    aw.dirty = true;
+                }
             }
             HostEvent::OpenProjector(target) => {
                 self.open_projector(event_loop, target);
+            }
+            HostEvent::OpenSettings(tab) => {
+                self.open_aux_window(event_loop, AuxWindowKind::Settings, tab);
+            }
+            HostEvent::OpenAuxWindow(kind) => {
+                self.open_aux_window(event_loop, kind, None);
+            }
+            HostEvent::RequestExit => {
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_secs(6));
+                    std::process::exit(0);
+                });
+                self.shutdown();
+                event_loop.exit();
             }
         }
     }
@@ -1129,6 +1498,75 @@ impl ApplicationHandler<HostEvent> for KestrelHost {
         window_id: WindowId,
         event: WindowEvent,
     ) {
+        // Route detachable auxiliary OS windows (`Settings`, `About`, `Filters`, `AddSource`, `EditSource`, `AddAudio`)
+        if let Some(idx) = self.aux_windows.iter().position(|w| w.window_id == window_id) {
+            match event {
+                WindowEvent::CloseRequested => {
+                    self.close_aux_window(window_id);
+                }
+                WindowEvent::Resized(size) => {
+                    if let Some(ref gpu) = self.gpu {
+                        let aw = &mut self.aux_windows[idx];
+                        if let Some(ev) = aw.pending_cursor_event.take() {
+                            let _ = aw.egui_state.on_window_event(&aw.window, &ev);
+                        }
+                        let _ = aw.egui_state.on_window_event(&aw.window, &event);
+                        if size.width > 0 && size.height > 0 {
+                            if aw.presenter.width() != size.width
+                                || aw.presenter.height() != size.height
+                            {
+                                gpu.device.poll(wgpu::Maintain::Wait);
+                                if let Err(e) =
+                                    aw.presenter.resize(&gpu.device, size.width, size.height)
+                                {
+                                    log::warn!("Aux window DComp resize warning: {e:#}");
+                                }
+                            }
+                            aw.dirty = true;
+                        }
+                    }
+                }
+                WindowEvent::ScaleFactorChanged { .. } => {
+                    let aw = &mut self.aux_windows[idx];
+                    let _ = aw.egui_state.on_window_event(&aw.window, &event);
+                    aw.dirty = true;
+                }
+                WindowEvent::RedrawRequested => {
+                    let aw = &mut self.aux_windows[idx];
+                    aw.redraw_in_flight = false;
+                    aw.redraw_requested_at = None;
+                    self.render_aux_window(window_id);
+                }
+                WindowEvent::CursorMoved { .. } => {
+                    let aw = &mut self.aux_windows[idx];
+                    aw.pending_cursor_event = Some(event);
+                    aw.hover_dirty = true;
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    let aw = &mut self.aux_windows[idx];
+                    aw.pending_cursor_event = None;
+                    let _ = aw.egui_state.on_window_event(&aw.window, &event);
+                    aw.dirty = true;
+                }
+                WindowEvent::Focused(_) | WindowEvent::Occluded(false) => {
+                    let aw = &mut self.aux_windows[idx];
+                    let _ = aw.egui_state.on_window_event(&aw.window, &event);
+                    aw.dirty = true;
+                }
+                _ => {
+                    let aw = &mut self.aux_windows[idx];
+                    if let Some(ev) = aw.pending_cursor_event.take() {
+                        let _ = aw.egui_state.on_window_event(&aw.window, &ev);
+                    }
+                    let resp = aw.egui_state.on_window_event(&aw.window, &event);
+                    if resp.repaint {
+                        aw.dirty = true;
+                    }
+                }
+            }
+            return;
+        }
+
         // Route Preview Projector window events independently so closing/toggling it never closes Kestrel!
         if self
             .projector
@@ -1266,13 +1704,14 @@ impl ApplicationHandler<HostEvent> for KestrelHost {
                         self.is_minimized = false;
                         self.is_occluded = false;
                         vis_changed = true;
-                        if gpu.surface_config.width != size.width
-                            || gpu.surface_config.height != size.height
+                        if gpu.presenter.width() != size.width
+                            || gpu.presenter.height() != size.height
                         {
-                            gpu.device.poll(wgpu::Maintain::Wait);
-                            gpu.surface_config.width = size.width;
-                            gpu.surface_config.height = size.height;
-                            gpu.surface.configure(&gpu.device, &gpu.surface_config);
+                            if let Err(e) =
+                                gpu.presenter.resize(&gpu.device, size.width, size.height)
+                            {
+                                log::warn!("DComp resize warning: {e:#}");
+                            }
                             self.cached_primitives.clear();
                         }
                         self.ui_dirty = true;
@@ -1282,18 +1721,35 @@ impl ApplicationHandler<HostEvent> for KestrelHost {
                     self.sync_ui_visibility();
                 }
             }
+            WindowEvent::Moved(_) => {
+                if let Some(ref gpu) = self.gpu {
+                    if let Some(mhz) = gpu
+                        .window
+                        .current_monitor()
+                        .and_then(|m| m.refresh_rate_millihertz())
+                    {
+                        self.monitor_refresh_hz = ((mhz as f64) / 1000.0).clamp(60.0, 360.0);
+                    }
+                }
+            }
             WindowEvent::ScaleFactorChanged { .. } => {
                 self.flush_pending_cursor();
                 if let (Some(ref mut egui_state), Some(ref mut gpu)) =
                     (&mut self.egui_state, &mut self.gpu)
                 {
+                    if let Some(mhz) = gpu
+                        .window
+                        .current_monitor()
+                        .and_then(|m| m.refresh_rate_millihertz())
+                    {
+                        self.monitor_refresh_hz = ((mhz as f64) / 1000.0).clamp(60.0, 360.0);
+                    }
                     let _ = egui_state.on_window_event(&gpu.window, &event);
                     let size = gpu.window.inner_size();
                     if size.width > 0 && size.height > 0 {
-                        gpu.device.poll(wgpu::Maintain::Wait);
-                        gpu.surface_config.width = size.width;
-                        gpu.surface_config.height = size.height;
-                        gpu.surface.configure(&gpu.device, &gpu.surface_config);
+                        if let Err(e) = gpu.presenter.resize(&gpu.device, size.width, size.height) {
+                            log::warn!("DComp scale-factor resize warning: {e:#}");
+                        }
                         self.cached_primitives.clear();
                         self.ui_dirty = true;
                     }
@@ -1313,16 +1769,8 @@ impl ApplicationHandler<HostEvent> for KestrelHost {
                 }
                 self.ui_dirty = true;
             }
-            WindowEvent::MouseInput { state, .. } => {
+            WindowEvent::MouseInput { .. } => {
                 self.flush_pending_cursor();
-                match state {
-                    ElementState::Pressed => {
-                        self.pressed_buttons = self.pressed_buttons.saturating_add(1);
-                    }
-                    ElementState::Released => {
-                        self.pressed_buttons = self.pressed_buttons.saturating_sub(1);
-                    }
-                }
                 if let (Some(ref mut egui_state), Some(ref gpu)) = (&mut self.egui_state, &self.gpu)
                 {
                     let _ = egui_state.on_window_event(&gpu.window, &event);
@@ -1340,7 +1788,6 @@ impl ApplicationHandler<HostEvent> for KestrelHost {
             WindowEvent::Focused(focused) => {
                 self.is_focused = focused;
                 if !focused {
-                    self.pressed_buttons = 0;
                     if let Some(ref gpu) = self.gpu {
                         self.is_occluded = window_is_fully_occluded(&gpu.window);
                         self.last_occlusion_check = Instant::now();
@@ -1390,6 +1837,51 @@ impl ApplicationHandler<HostEvent> for KestrelHost {
                 None => t,
             });
         };
+
+        // Drive all open detachable auxiliary OS windows even if main window is minimized/occluded
+        let cur_theme = theme::current_theme();
+        let hover_interval =
+            Duration::from_secs_f64(0.85 / self.monitor_refresh_hz.clamp(60.0, 360.0));
+        for aw in &mut self.aux_windows {
+            if aw.applied_theme != cur_theme {
+                theme::apply_studio_theme(&aw.egui_ctx, cur_theme);
+                aw.applied_theme = cur_theme;
+                aw.dirty = true;
+            }
+            if let Some(at) = aw.egui_repaint_at {
+                if now >= at {
+                    aw.dirty = true;
+                    aw.egui_repaint_at = None;
+                } else {
+                    add_deadline(at);
+                }
+            }
+            if aw.hover_dirty {
+                let next_hover = aw.last_draw + hover_interval;
+                if now >= next_hover {
+                    aw.dirty = true;
+                    aw.hover_dirty = false;
+                } else {
+                    add_deadline(next_hover);
+                }
+            }
+            if aw.redraw_in_flight
+                && aw
+                    .redraw_requested_at
+                    .is_some_and(|t| now.duration_since(t) > Duration::from_millis(120))
+            {
+                aw.redraw_in_flight = false;
+                aw.redraw_requested_at = None;
+                aw.dirty = true;
+            }
+            if aw.dirty && !aw.redraw_in_flight {
+                aw.redraw_in_flight = true;
+                aw.redraw_requested_at = Some(now);
+                aw.window.request_redraw();
+            } else if aw.redraw_in_flight {
+                add_deadline(now + Duration::from_millis(125));
+            }
+        }
 
         // Drive Preview Projector at full live FPS even when the main Kestrel window is minimized/occluded!
         // Includes a 120ms watchdog so style/fullscreen transitions can NEVER strand `redraw_in_flight`.
@@ -1489,14 +1981,12 @@ impl ApplicationHandler<HostEvent> for KestrelHost {
             }
         }
 
-        // 3. Coalesced mouse hover / drag UI refresh
+        // 3. Coalesced mouse hover / drag UI refresh at native monitor refresh rate (e.g. 144/240 Hz!)
+        // 0.85x frame cadence avoids missing a 144 Hz Fifo vblank by jitter, while coalescing
+        // 1000–8000 Hz gaming mice into 1 crisp UI pass per display refresh and 0 when stationary.
         if self.hover_dirty {
-            let is_dragging = self.pressed_buttons > 0 || self.egui_ctx.is_using_pointer();
-            let hover_interval = if is_dragging {
-                Duration::from_millis(16) // 60 Hz responsive drag / slider / resize
-            } else {
-                Duration::from_millis(33) // 30 Hz snappy hover (cuts 144 Hz / 1000 Hz CPU spikes)
-            };
+            let hover_interval =
+                Duration::from_secs_f64(0.85 / self.monitor_refresh_hz.clamp(60.0, 360.0));
             let next_hover = self.last_ui_draw + hover_interval;
             if now >= next_hover {
                 self.ui_dirty = true;

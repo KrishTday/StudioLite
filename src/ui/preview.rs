@@ -12,7 +12,7 @@ use std::sync::Arc;
 pub struct PreviewState {
     dragging_mode: Option<DragMode>,
     cached_monitors: Vec<MonitorInfo>,
-    cached_spec_key: (u32, u32, u32, bool),
+    cached_spec_key: (u32, u32, u32, bool, &'static str),
     cached_spec_galley: Option<Arc<egui::Galley>>,
     cached_rec_secs: u64,
     cached_rec_galley: Option<Arc<egui::Galley>>,
@@ -60,8 +60,8 @@ impl PreviewState {
         let (outer_rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
         let painter = ui.painter_at(outer_rect);
 
-        // Dark theater backdrop
-        painter.rect_filled(outer_rect, CornerRadius::same(6), Color32::from_rgb(9, 11, 15));
+        // Dark theater backdrop matching active theme
+        painter.rect_filled(outer_rect, CornerRadius::same(8), theme::palette().extreme_bg);
 
         let viewport = Rect::from_center_size(outer_rect.center(), Vec2::new(disp_w, disp_h));
         let scale_x = viewport.width() / canvas_w;
@@ -69,20 +69,20 @@ impl PreviewState {
 
         // Render zero-copy native GPU texture directly from compositor (or sleek disabled-preview placeholder!)
         if !config.video.preview_enabled {
-            painter.rect_filled(viewport, CornerRadius::ZERO, Color32::from_rgb(14, 18, 25));
+            painter.rect_filled(viewport, CornerRadius::ZERO, theme::bg_panel());
             painter.text(
                 Pos2::new(viewport.center().x, viewport.center().y - 16.0),
                 egui::Align2::CENTER_CENTER,
                 "Preview Disabled  (Zero UI Preview GPU Overhead)",
                 egui::FontId::proportional(14.5),
-                theme::TEXT_PRIMARY,
+                theme::text_primary(),
             );
             painter.text(
                 Pos2::new(viewport.center().x, viewport.center().y + 6.0),
                 egui::Align2::CENTER_CENTER,
                 "Right-click to re-enable • Recording & Replay Buffer run at full speed",
                 egui::FontId::proportional(11.5),
-                theme::TEXT_MUTED,
+                theme::text_muted(),
             );
             let btn_rect = Rect::from_center_size(
                 Pos2::new(viewport.center().x, viewport.center().y + 38.0),
@@ -103,13 +103,13 @@ impl PreviewState {
                 Color32::WHITE,
             );
         } else {
-            painter.rect_filled(viewport, CornerRadius::ZERO, Color32::from_rgb(16, 20, 28));
+            painter.rect_filled(viewport, CornerRadius::ZERO, theme::bg_panel());
             painter.text(
                 viewport.center(),
                 egui::Align2::CENTER_CENTER,
                 "Initializing GPU Live Preview...",
                 egui::FontId::proportional(15.0),
-                theme::TEXT_MUTED,
+                theme::text_muted(),
             );
         }
 
@@ -124,7 +124,7 @@ impl PreviewState {
                 } else if stats.is_replay_running {
                     theme::ACCENT_AMBER
                 } else {
-                    theme::BORDER_SUBTLE
+                    theme::border_subtle()
                 },
             ),
             StrokeKind::Outside,
@@ -192,9 +192,9 @@ impl PreviewState {
                         Rect::from_center_size(src_rect.right_bottom(), Vec2::splat(11.0));
 
                     let outline_col = if src.locked {
-                        theme::TEXT_MUTED
+                        theme::text_muted()
                     } else {
-                        theme::ACCENT_CYAN
+                        theme::accent()
                     };
                     painter.rect_stroke(
                         src_rect,
@@ -213,7 +213,7 @@ impl PreviewState {
                             painter.rect_filled(
                                 Rect::from_center_size(corner, Vec2::splat(7.0)),
                                 CornerRadius::same(1),
-                                theme::ACCENT_CYAN,
+                                theme::accent(),
                             );
                         }
 
@@ -301,6 +301,13 @@ impl PreviewState {
                 config_dirty = true;
                 ui.close_menu();
             }
+            if ui
+                .checkbox(&mut config.video.preview_overlays, "Show Preview Overlays")
+                .changed()
+            {
+                config_dirty = true;
+                ui.close_menu();
+            }
             ui.separator();
             let menu_target_id = selected_source_id.clone().or_else(|| {
                 config
@@ -312,7 +319,7 @@ impl PreviewState {
                 ui.label(
                     RichText::new("No sources in active scene")
                         .size(12.0)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                 );
                 return;
             };
@@ -329,7 +336,7 @@ impl PreviewState {
                 RichText::new(&src.name)
                     .strong()
                     .size(12.0)
-                    .color(theme::ACCENT_CYAN),
+                    .color(theme::accent()),
             );
             ui.separator();
 
@@ -339,7 +346,7 @@ impl PreviewState {
                 ui.close_menu();
             }
 
-            if ui.button("⤢  Stretch to Screen").clicked() {
+            if ui.button("⛶  Stretch to Screen").clicked() {
                 src.transform.x = 0.0;
                 src.transform.y = 0.0;
                 src.transform.width = canvas_w;
@@ -393,7 +400,8 @@ impl PreviewState {
             }
         });
 
-        // Floating HUD pills on top of viewport
+        // Optional floating HUD pills on top of viewport (off by default for a clean OBS-like canvas)
+        if config.video.preview_overlays {
         let mut pill_x = viewport.left() + 10.0;
         let pill_y = viewport.top() + 10.0;
 
@@ -466,18 +474,21 @@ impl PreviewState {
         }
 
         // Top-right video spec pill (cached galley — zero font shaping per frame!)
+        let enc_short = config.encoder.encoder.short_label();
         let spec_key = (
             config.video.canvas_width,
             config.video.canvas_height,
             config.video.fps,
-            config.encoder.ten_bit,
+            config.encoder.ten_bit && config.encoder.encoder.supports_10bit(),
+            enc_short,
         );
         if self.cached_spec_galley.is_none() || self.cached_spec_key != spec_key {
             let spec = format!(
-                "{}x{}  •  {} FPS  •  AV1{}",
+                "{}x{}  •  {} FPS  •  {}{}",
                 spec_key.0,
                 spec_key.1,
                 spec_key.2,
+                spec_key.4,
                 if spec_key.3 { " 10-bit" } else { "" }
             );
             self.cached_spec_galley = Some(painter.layout_no_wrap(
@@ -503,6 +514,7 @@ impl PreviewState {
                 galley.clone(),
                 Color32::WHITE,
             );
+        }
         }
 
         (config_dirty, open_filters_for)

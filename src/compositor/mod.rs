@@ -99,6 +99,7 @@ enum DrawItem {
 #[derive(Clone)]
 pub struct SharedGpuContext {
     pub adapter_name: String,
+    pub adapter_vendor: u32,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub renderer: Arc<egui::mutex::RwLock<egui_wgpu::Renderer>>,
@@ -1242,7 +1243,8 @@ impl GpuCompositor {
         frames: &[(usize, SourceFrame)],
         export: &ZeroCopyEncExport,
         scene_dirty: bool,
-        ui_visible: bool,
+        preview_active: bool,
+        update_preview_canvas: bool,
     ) -> bool {
         let need_canvas_update = scene_dirty || !self.canvas_valid;
 
@@ -1250,7 +1252,7 @@ impl GpuCompositor {
         // Sends WGC's D3D11 surface directly to `kestrel-nvenc` (0 D3D12 encoder work, 0 DX12 NVENC imports!).
         if self.canvas_w == export.width && self.canvas_h == export.height {
             if let Some((src_idx, surface, seq)) = self.find_direct_wgc_source(sources, frames) {
-                if ui_visible {
+                if preview_active && update_preview_canvas {
                     if need_canvas_update
                         && self.ensure_shared_imported(&sources[src_idx].id, &surface)
                     {
@@ -1294,7 +1296,7 @@ impl GpuCompositor {
                             self.canvas_valid = true;
                         }
                     }
-                } else {
+                } else if !preview_active || scene_dirty {
                     self.canvas_valid = false;
                 }
 
@@ -1341,7 +1343,7 @@ impl GpuCompositor {
             None
         };
 
-        let need_preview_refresh = ui_visible && !self.canvas_valid;
+        let need_preview_refresh = preview_active && update_preview_canvas && !self.canvas_valid;
 
         if free_slot.is_none() && !scene_dirty && !need_preview_refresh {
             return false;
@@ -1376,9 +1378,9 @@ impl GpuCompositor {
         }
 
         // DIRECT-TO-NVENC RENDER TARGET FAST-PATH (eliminates 33 MB 4K copy_texture_to_texture!):
-        // When UI is minimized/hidden and canvas dims match encoder dims, composite shaders directly
-        // into `imp.views[slot_idx]` (NVENC's registered D3D11 shared texture)!
-        let can_render_direct_to_slot = !ui_visible
+        // When UI is minimized/hidden OR skipping an alternate unfocused preview tick (30 FPS cap)
+        // and canvas dims match encoder dims, composite shaders directly into `imp.views[slot_idx]`!
+        let can_render_direct_to_slot = (!preview_active || !update_preview_canvas)
             && free_slot.is_some_and(|slot_idx| {
                 self.enc_import.as_ref().is_some_and(|imp| {
                     slot_idx < imp.views.len()
@@ -2196,6 +2198,8 @@ fn run_engine_loop(
     let mut enc_audio_mask: u8 = 0;
 
     let mut fps_counter: u32 = 0;
+    let mut rendered_in_window: bool = false;
+    let mut last_render_ms: f32 = 0.0;
     let mut fps_window_start = Instant::now();
     let mut sample_accum: u64 = 0;
     let mut last_sync = Instant::now() - Duration::from_secs(10);
@@ -2203,9 +2207,10 @@ fn run_engine_loop(
 
     let mut frames_scratch: Vec<(usize, SourceFrame)> = Vec::with_capacity(8);
     let mut seqs_scratch: Vec<(usize, u64)> = Vec::with_capacity(8);
-    let mut idle_static_ticks: u32 = 0;
     let mut was_ui_visible = false;
     let mut was_projector_open = false;
+    let mut unfocused_preview_toggle = false;
+    let mut preview_catchup_needed = false;
     let mut last_stored_cap: u32 = u32::MAX;
     let mut last_stored_audio_active: Option<bool> = None;
     let mut last_reported_fps_key: (u32, u32) = (u32::MAX, u32::MAX);
@@ -2252,13 +2257,12 @@ fn run_engine_loop(
         };
         if desired_cap != last_stored_cap {
             runtime.capture_fps_cap.store(desired_cap, Ordering::Relaxed);
+            capture.notify_cap_changed();
             last_stored_cap = desired_cap;
         }
         let desired_audio_active = is_encoding || ui_visible;
         if last_stored_audio_active != Some(desired_audio_active) {
-            runtime
-                .audio_active
-                .store(desired_audio_active, Ordering::Relaxed);
+            runtime.set_audio_active(desired_audio_active);
             last_stored_audio_active = Some(desired_audio_active);
         }
 
@@ -2297,12 +2301,19 @@ fn run_engine_loop(
             }
             zc_audio_batch_ticks = 0;
             sample_accum = 0;
+            audio.flush_rings();
             next_tick = Instant::now();
         }
         was_encoding = is_encoding;
 
         if !is_encoding && !ui_visible && !projector_open {
-            timer.sleep(Duration::from_millis(100));
+            // Event-driven kernel park (0.5 wakes/sec max, <0.05ms instant wake on hotkey, restore, or shutdown!)
+            runtime.wait_engine_idle(Duration::from_secs(2), || {
+                encoder.is_active()
+                    || runtime.ui_visible.load(Ordering::Acquire)
+                    || runtime.projector_open.load(Ordering::Acquire)
+                    || runtime.is_shutdown()
+            });
             next_tick = Instant::now();
             continue;
         }
@@ -2321,103 +2332,113 @@ fn run_engine_loop(
 
         let frame_start = Instant::now();
 
-        // Lock-free fast-path when desktop is static (works BOTH idle AND while recording!):
-        // skips WGC RwLock reads and Arc<SharedGpuSurface> refcount bumps every unchanged tick!
-        seqs_scratch.clear();
-        let mut fast_unchanged = !preview_just_shown
-            && rev == last_rendered_rev
-            && !last_rendered_seqs.is_empty()
-            && !frames_scratch.is_empty();
-        if fast_unchanged {
-            for (idx, src) in active_sources.iter().enumerate() {
-                if src.visible {
-                    if let Some(s) = capture.latest_seq(&src.id) {
-                        seqs_scratch.push((idx, s));
+        // Fast idle skip when Preview is OFF and not encoding: release pinned WGC surface refs
+        // immediately and skip all per-tick capture/sequence polling (0% GPU, ~0% CPU).
+        let (scene_dirty, did_render) = if !is_encoding && !preview_active {
+            if !frames_scratch.is_empty() {
+                frames_scratch.clear();
+                last_rendered_seqs.clear();
+            }
+            (false, false)
+        } else {
+            // Lock-free fast-path when desktop is static (works BOTH idle AND while recording!):
+            // skips WGC RwLock reads and Arc<SharedGpuSurface> refcount bumps every unchanged tick!
+            seqs_scratch.clear();
+            let mut fast_unchanged = !preview_just_shown
+                && rev == last_rendered_rev
+                && !last_rendered_seqs.is_empty()
+                && !frames_scratch.is_empty();
+            if fast_unchanged {
+                for (idx, src) in active_sources.iter().enumerate() {
+                    if src.visible {
+                        if let Some(s) = capture.latest_seq(&src.id) {
+                            seqs_scratch.push((idx, s));
+                        }
                     }
                 }
-            }
-            if seqs_scratch != last_rendered_seqs {
-                fast_unchanged = false;
-            } else if is_encoding && prev_tick_was_dirty {
-                // Zero-duplicate arrival-snap (0% CPU kernel wait): during active gameplay, if a
-                // brand-new WGC frame is <3.2ms away from landing on this tick boundary, catch it
-                // cleanly instead of emitting a duplicate frame!
-                let snap_deadline = frame_start + Duration::from_micros(3200);
-                let woke = capture.wait_for_frame_until(snap_deadline, || {
-                    seqs_scratch.clear();
-                    for (idx, src) in active_sources.iter().enumerate() {
-                        if src.visible {
-                            if let Some(s) = capture.latest_seq(&src.id) {
-                                seqs_scratch.push((idx, s));
+                if seqs_scratch != last_rendered_seqs {
+                    fast_unchanged = false;
+                } else if is_encoding && prev_tick_was_dirty {
+                    // Zero-duplicate arrival-snap (0% CPU kernel wait): during active gameplay, if a
+                    // brand-new WGC frame is <3.2ms away from landing on this tick boundary, catch it
+                    // cleanly instead of emitting a duplicate frame!
+                    let snap_deadline = frame_start + Duration::from_micros(3200);
+                    let woke = capture.wait_for_frame_until(snap_deadline, || {
+                        seqs_scratch.clear();
+                        for (idx, src) in active_sources.iter().enumerate() {
+                            if src.visible {
+                                if let Some(s) = capture.latest_seq(&src.id) {
+                                    seqs_scratch.push((idx, s));
+                                }
                             }
                         }
+                        seqs_scratch != last_rendered_seqs
+                    });
+                    if woke {
+                        fast_unchanged = false;
                     }
-                    seqs_scratch != last_rendered_seqs
-                });
-                if woke {
-                    fast_unchanged = false;
                 }
             }
-        }
 
-        if !fast_unchanged && (is_encoding || preview_active) {
-            frames_scratch.clear();
-            seqs_scratch.clear();
-            for (idx, src) in active_sources.iter().enumerate() {
-                if src.visible {
-                    if let Some(f) = capture.get_frame(&src.id) {
-                        let dims = f.dims();
-                        if last_dims[idx] != dims {
-                            last_dims[idx] = dims;
-                            runtime
-                                .source_native_sizes
-                                .write()
-                                .insert(src.id.clone(), dims);
+            if !fast_unchanged {
+                frames_scratch.clear();
+                seqs_scratch.clear();
+                for (idx, src) in active_sources.iter().enumerate() {
+                    if src.visible {
+                        if let Some(f) = capture.get_frame(&src.id) {
+                            let dims = f.dims();
+                            if last_dims[idx] != dims {
+                                last_dims[idx] = dims;
+                                runtime
+                                    .source_native_sizes
+                                    .write()
+                                    .insert(src.id.clone(), dims);
+                            }
+                            seqs_scratch.push((idx, f.seq()));
+                            frames_scratch.push((idx, f));
                         }
-                        seqs_scratch.push((idx, f.seq()));
-                        frames_scratch.push((idx, f));
                     }
                 }
-            }
 
-            // Adaptive Nearest-Neighbor Temporal Sampling (strict CFR 60/1, 0% CPU kernel wait!):
-            // Pick the topmost active GPU source (index 0 = topmost layer in painter's order).
-            if is_encoding && prev_tick_was_dirty {
-                if let Some((primary_idx, primary_seq, captured_at, interval_us)) = frames_scratch
-                    .iter()
-                    .find_map(|(i, f)| f.timing().map(|(t, iv)| (*i, f.seq(), t, iv)))
-                {
-                    if (3_000..=18_000).contains(&interval_us) {
-                        let t_period = Duration::from_micros(interval_us as u64);
-                        let half_period = t_period / 2;
-                        let age = frame_start.saturating_duration_since(captured_at);
-                        if age > half_period && age < t_period + Duration::from_millis(2) {
-                            let max_wait = (t_period.saturating_sub(age)
-                                + Duration::from_micros(800))
-                            .min(age)
-                            .min(Duration::from_micros(4500));
-                            if max_wait >= Duration::from_micros(300) {
-                                let src_id = &active_sources[primary_idx].id;
-                                let snap_deadline = frame_start + max_wait;
-                                let woke = capture.wait_for_frame_until(snap_deadline, || {
-                                    capture
-                                        .latest_seq(src_id)
-                                        .is_some_and(|s| s != primary_seq)
-                                });
-                                if woke {
-                                    if let Some(newer) = capture.get_frame(src_id) {
-                                        let new_seq = newer.seq();
-                                        if let Some(slot) = frames_scratch
-                                            .iter_mut()
-                                            .find(|(i, _)| *i == primary_idx)
-                                        {
-                                            slot.1 = newer;
-                                        }
-                                        if let Some(s_slot) = seqs_scratch
-                                            .iter_mut()
-                                            .find(|(i, _)| *i == primary_idx)
-                                        {
-                                            s_slot.1 = new_seq;
+                // Adaptive Nearest-Neighbor Temporal Sampling (strict CFR 60/1, 0% CPU kernel wait!):
+                // Pick the topmost active GPU source (index 0 = topmost layer in painter's order).
+                if is_encoding && prev_tick_was_dirty {
+                    if let Some((primary_idx, primary_seq, captured_at, interval_us)) = frames_scratch
+                        .iter()
+                        .find_map(|(i, f)| f.timing().map(|(t, iv)| (*i, f.seq(), t, iv)))
+                    {
+                        if (3_000..=18_000).contains(&interval_us) {
+                            let t_period = Duration::from_micros(interval_us as u64);
+                            let half_period = t_period / 2;
+                            let age = frame_start.saturating_duration_since(captured_at);
+                            if age > half_period && age < t_period + Duration::from_millis(2) {
+                                let max_wait = (t_period.saturating_sub(age)
+                                    + Duration::from_micros(800))
+                                .min(age)
+                                .min(Duration::from_micros(4500));
+                                if max_wait >= Duration::from_micros(300) {
+                                    let src_id = &active_sources[primary_idx].id;
+                                    let snap_deadline = frame_start + max_wait;
+                                    let woke = capture.wait_for_frame_until(snap_deadline, || {
+                                        capture
+                                            .latest_seq(src_id)
+                                            .is_some_and(|s| s != primary_seq)
+                                    });
+                                    if woke {
+                                        if let Some(newer) = capture.get_frame(src_id) {
+                                            let new_seq = newer.seq();
+                                            if let Some(slot) = frames_scratch
+                                                .iter_mut()
+                                                .find(|(i, _)| *i == primary_idx)
+                                            {
+                                                slot.1 = newer;
+                                            }
+                                            if let Some(s_slot) = seqs_scratch
+                                                .iter_mut()
+                                                .find(|(i, _)| *i == primary_idx)
+                                            {
+                                                s_slot.1 = new_seq;
+                                            }
                                         }
                                     }
                                 }
@@ -2426,12 +2447,27 @@ fn run_engine_loop(
                     }
                 }
             }
-        }
 
-        let scene_dirty = !fast_unchanged
-            && (rev != last_rendered_rev || seqs_scratch != last_rendered_seqs || preview_just_shown);
-        let did_render = is_encoding || (preview_active && scene_dirty);
+            let sd = !fast_unchanged
+                && (rev != last_rendered_rev
+                    || seqs_scratch != last_rendered_seqs
+                    || preview_just_shown);
+            (sd, is_encoding || (preview_active && sd))
+        };
         prev_tick_was_dirty = scene_dirty;
+
+        let ui_focused = runtime.ui_focused.load(Ordering::Acquire);
+        let throttle_unfocused_preview =
+            is_encoding && preview_active && !ui_focused && !projector_open && target_fps > 30;
+        let update_preview_canvas = if !preview_active {
+            preview_catchup_needed = false;
+            false
+        } else if throttle_unfocused_preview && !preview_just_shown && rev == last_rendered_rev {
+            unfocused_preview_toggle = !unfocused_preview_toggle;
+            unfocused_preview_toggle
+        } else {
+            true
+        };
 
         let mut nv12_opt: Option<Vec<u8>> = None;
         if did_render {
@@ -2447,6 +2483,7 @@ fn run_engine_loop(
                         zc,
                         scene_dirty,
                         preview_active,
+                        update_preview_canvas,
                     );
                     if !sent {
                         encoder.note_dropped_frame();
@@ -2519,57 +2556,63 @@ fn run_engine_loop(
             );
         }
 
-        if preview_active && scene_dirty {
-            if let Some(ref wake) = preview_wakeup {
-                wake();
+        if preview_active {
+            if !update_preview_canvas {
+                if scene_dirty {
+                    preview_catchup_needed = true;
+                }
+            } else if scene_dirty || preview_catchup_needed {
+                preview_catchup_needed = false;
+                if let Some(ref wake) = preview_wakeup {
+                    wake();
+                }
             }
         }
 
         let elapsed_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+        if did_render {
+            rendered_in_window = true;
+            last_render_ms = elapsed_ms;
+        }
         fps_counter += 1;
 
         let win_elapsed = fps_window_start.elapsed();
         if win_elapsed >= Duration::from_millis(500) {
-            let measured_fps = (fps_counter as f32) / win_elapsed.as_secs_f32();
+            let raw_fps = (fps_counter as f32) / win_elapsed.as_secs_f32();
+            // When idle with no GPU rendering, snap tiny OS timer wobble (±0.6 FPS) to exact target
+            // so telemetry_seq stays constant and the UI performs ZERO unnecessary idle redraws/presents!
+            let measured_fps = if !is_encoding
+                && !rendered_in_window
+                && (raw_fps - (loop_fps as f32)).abs() <= 0.6
+            {
+                loop_fps as f32
+            } else {
+                raw_fps
+            };
+            let reported_ms = if rendered_in_window { last_render_ms } else { 0.0 };
             let new_fps_key = (
                 (measured_fps * 10.0).round() as u32,
-                if did_render {
-                    (elapsed_ms * 10.0).round() as u32
-                } else {
-                    last_reported_fps_key.1
-                },
+                (reported_ms * 10.0).round() as u32,
             );
             let mut stats = runtime.stats.write();
             stats.compositor_fps = measured_fps;
-            if did_render {
-                stats.compositor_frame_ms = elapsed_ms;
-            }
+            stats.compositor_frame_ms = reported_ms;
             drop(stats);
             if new_fps_key != last_reported_fps_key {
                 last_reported_fps_key = new_fps_key;
                 runtime.telemetry_seq.fetch_add(1, Ordering::Relaxed);
             }
             fps_counter = 0;
+            rendered_in_window = false;
             fps_window_start = Instant::now();
         }
 
-        let is_still_idle =
-            !is_encoding && !did_render && !runtime.has_audible_signal.load(Ordering::Relaxed);
-        if is_still_idle {
-            idle_static_ticks = idle_static_ticks.saturating_add(1);
-        } else {
-            idle_static_ticks = 0;
-        }
-
-        // Quarter background polling wakeups during deep visual+audio stillness (instant 60Hz snap-back on motion/record)
-        let effective_tick_fps = if idle_static_ticks > 30 && !projector_open {
-            (loop_fps / 4).max(15)
-        } else if idle_static_ticks > 30 {
-            (loop_fps / 2).max(20)
-        } else {
-            loop_fps
-        };
-        let tick_dur = Duration::from_secs_f64(1.0 / (effective_tick_fps as f64));
+        // Always maintain full target_fps studio clock while visible or encoding so:
+        // - Turning Preview OFF stays locked at 60.0 FPS (0.0 ms GPU work) instead of dropping to 15 FPS,
+        // - Audio VU meters remain smooth at 60 Hz, and
+        // - WASAPI rings drain at exact 48 kHz with zero pre-recording audio backlog.
+        // (When minimized/occluded and idle, the deep 100ms sleep above pauses both WGC & audio at ~0% CPU.)
+        let tick_dur = Duration::from_secs_f64(1.0 / (loop_fps as f64));
         // Avoid bursting back-to-back frames after one-time Frame-0 DX12 texture imports!
         if just_started_encoding {
             next_tick = Instant::now();

@@ -47,6 +47,10 @@ pub struct PanelDialogs {
 
     pub adding_scene_name: Option<String>,
     pub renaming_scene: Option<(String, String)>,
+
+    pub just_opened_add_source: bool,
+    pub just_opened_edit_source: bool,
+    pub just_opened_add_audio: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -89,6 +93,10 @@ impl Default for PanelDialogs {
 
             adding_scene_name: None,
             renaming_scene: None,
+
+            just_opened_add_source: false,
+            just_opened_edit_source: false,
+            just_opened_add_audio: false,
         }
     }
 }
@@ -101,6 +109,7 @@ impl PanelDialogs {
         self.selected_window_idx = 0;
         self.window_search.clear();
         self.show_add_source = true;
+        self.just_opened_add_source = true;
     }
 
     pub fn open_edit_source(&mut self, src: &SourceConfig) {
@@ -169,6 +178,7 @@ impl PanelDialogs {
             image_path,
             color_rgba,
         });
+        self.just_opened_edit_source = true;
     }
 
     pub fn open_add_audio(&mut self) {
@@ -178,6 +188,7 @@ impl PanelDialogs {
         self.selected_audio_idx = 0;
         self.process_search.clear();
         self.show_add_audio = true;
+        self.just_opened_add_audio = true;
     }
 }
 
@@ -197,7 +208,7 @@ pub fn show_scenes_dock(
                 RichText::new("SCENES")
                     .strong()
                     .size(11.5)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::text_muted()),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -313,47 +324,61 @@ pub fn show_scenes_dock(
 
                 for (idx, scene) in config.scenes.iter().enumerate() {
                     let is_active = scene.id == config.active_scene_id;
+                    let row_w = ui.available_width();
+                    let (row_rect, resp) = ui.allocate_exact_size(
+                        Vec2::new(row_w, 28.0),
+                        Sense::click(),
+                    );
+                    let hovered = resp.hovered();
                     let fill = if is_active {
-                        Color32::from_rgba_unmultiplied(56, 189, 248, 38)
+                        theme::accent_tint(38)
+                    } else if hovered {
+                        theme::palette().bg_hover
                     } else {
                         Color32::TRANSPARENT
                     };
                     let stroke = if is_active {
-                        Stroke::new(1.0_f32, theme::ACCENT_CYAN)
+                        Stroke::new(1.0_f32, theme::accent())
                     } else {
                         Stroke::NONE
                     };
-                    let resp = egui::Frame::new()
-                        .fill(fill)
-                        .stroke(stroke)
-                        .corner_radius(CornerRadius::same(5))
-                        .inner_margin(egui::Margin::symmetric(8, 5))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(&scene.name).color(if is_active {
+
+                    let painter = ui.painter();
+                    if fill != Color32::TRANSPARENT || stroke != Stroke::NONE {
+                        painter.rect(
+                            row_rect,
+                            CornerRadius::same(5),
+                            fill,
+                            stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+
+                    let text_rect = row_rect.shrink2(Vec2::new(9.0, 0.0));
+                    ui.allocate_new_ui(
+                        egui::UiBuilder::new()
+                            .max_rect(text_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&scene.name).size(12.5).color(if is_active {
                                         Color32::WHITE
                                     } else {
-                                        theme::TEXT_PRIMARY
+                                        theme::text_primary()
                                     }),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{}", scene.sources.len()))
-                                                .size(10.5)
-                                                .color(theme::TEXT_MUTED),
-                                        );
-                                    },
-                                );
-                            });
-                        })
-                        .response
-                        .interact(Sense::click());
+                                )
+                                .truncate()
+                                .selectable(false),
+                            );
+                        },
+                    );
 
-                    if resp.clicked() && !is_active {
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                    if resp.double_clicked() {
+                        rename_req = Some((scene.id.clone(), scene.name.clone()));
+                    } else if resp.clicked() && !is_active {
                         switch_to = Some(scene.id.clone());
                     }
 
@@ -365,7 +390,7 @@ pub fn show_scenes_dock(
                             RichText::new(&scene_name)
                                 .strong()
                                 .size(12.0)
-                                .color(theme::ACCENT_CYAN),
+                                .color(theme::accent()),
                         );
                         ui.separator();
                         if ui.button("Rename Scene").clicked() {
@@ -376,11 +401,11 @@ pub fn show_scenes_dock(
                             dup_idx = Some(idx);
                             ui.close_menu();
                         }
-                        if idx > 0 && ui.button("▲  Move Up").clicked() {
+                        if idx > 0 && ui.button("Move Up").clicked() {
                             move_up = Some(idx);
                             ui.close_menu();
                         }
-                        if idx + 1 < scene_count && ui.button("▼  Move Down").clicked() {
+                        if idx + 1 < scene_count && ui.button("Move Down").clicked() {
                             move_down = Some(idx);
                             ui.close_menu();
                         }
@@ -468,7 +493,7 @@ pub fn show_sources_dock(
                 RichText::new("SOURCES")
                     .strong()
                     .size(11.5)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::text_muted()),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -528,7 +553,7 @@ pub fn show_sources_dock(
                         ui.label(
                             RichText::new("No sources yet. Click '+ Add' to capture a Display or Window.")
                                 .size(11.5)
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                         );
                     }
                     for (idx, src) in scene.sources.iter_mut().enumerate() {
@@ -537,12 +562,12 @@ pub fn show_sources_dock(
                             src.filters.sharpen.enabled || src.filters.color_correction.enabled;
 
                         let fill = if is_selected {
-                            Color32::from_rgba_unmultiplied(56, 189, 248, 34)
+                            theme::accent_tint(34)
                         } else {
                             Color32::TRANSPARENT
                         };
                         let stroke = if is_selected {
-                            Stroke::new(1.0_f32, theme::ACCENT_CYAN)
+                            Stroke::new(1.0_f32, theme::accent())
                         } else {
                             Stroke::NONE
                         };
@@ -571,35 +596,30 @@ pub fn show_sources_dock(
                                             delete_idx = Some(idx);
                                         }
                                         if idx + 1 < len
-                                            && ui
-                                                .small_button("▼")
-                                                .on_hover_text("Move Down")
-                                                .clicked()
+                                            && arrow_small_button(ui, false, "Move Down")
                                         {
                                             move_down = Some(idx);
                                         }
-                                        if idx > 0
-                                            && ui
-                                                .small_button("▲")
-                                                .on_hover_text("Move Up")
-                                                .clicked()
-                                        {
+                                        if idx > 0 && arrow_small_button(ui, true, "Move Up") {
                                             move_up = Some(idx);
                                         }
 
-                                        // Filter button with active FX highlight
-                                        let fx_btn = egui::Button::new(
-                                            RichText::new("FX").size(10.5).color(if has_fx {
-                                                Color32::WHITE
-                                            } else {
-                                                theme::TEXT_MUTED
-                                            }),
-                                        )
-                                        .fill(if has_fx {
-                                            theme::ACCENT_PURPLE
+                                        // Filter button with automatic high-contrast text across all themes
+                                        let fx_bg = if has_fx {
+                                            theme::accent_secondary()
                                         } else {
-                                            theme::BG_CARD
-                                        });
+                                            theme::bg_card()
+                                        };
+                                        let fx_btn = egui::Button::new(
+                                            RichText::new("FX").strong().size(10.5).color(
+                                                if has_fx {
+                                                    theme::contrast_text(fx_bg)
+                                                } else {
+                                                    theme::text_muted()
+                                                },
+                                            ),
+                                        )
+                                        .fill(fx_bg);
                                         if ui
                                             .add(fx_btn)
                                             .on_hover_text(
@@ -652,9 +672,9 @@ pub fn show_sources_dock(
                                                     let icon_color = if is_selected {
                                                         Color32::WHITE
                                                     } else if src.visible {
-                                                        theme::TEXT_PRIMARY
+                                                        theme::text_primary()
                                                     } else {
-                                                        theme::TEXT_MUTED
+                                                        theme::text_muted()
                                                     };
                                                     match src.kind {
                                                         SourceKind::Display { .. } => {
@@ -712,9 +732,9 @@ pub fn show_sources_dock(
                                                             Color32::from_rgb(205, 228, 245)
                                                         }
                                                     } else if src.visible {
-                                                        theme::TEXT_PRIMARY
+                                                        theme::text_primary()
                                                     } else {
-                                                        theme::TEXT_MUTED
+                                                        theme::text_muted()
                                                     };
                                                     ui.add(
                                                         egui::Label::new(
@@ -728,6 +748,7 @@ pub fn show_sources_dock(
                                             )
                                             .response
                                             .interact(Sense::click())
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .on_hover_text(
                                                 "Click to select • Double-click to edit Properties • Right-click for menu",
                                             );
@@ -747,7 +768,7 @@ pub fn show_sources_dock(
                                                 RichText::new(&src.name)
                                                     .strong()
                                                     .size(12.0)
-                                                    .color(theme::ACCENT_CYAN),
+                                                    .color(theme::accent()),
                                             );
                                             ui.separator();
 
@@ -832,12 +853,12 @@ pub fn show_sources_dock(
                                                 ui.close_menu();
                                             }
 
-                                            if idx > 0 && ui.button("▲  Move Up").clicked() {
+                                            if idx > 0 && ui.button("Move Up").clicked() {
                                                 move_up = Some(idx);
                                                 ui.close_menu();
                                             }
                                             if idx + 1 < len
-                                                && ui.button("▼  Move Down").clicked()
+                                                && ui.button("Move Down").clicked()
                                             {
                                                 move_down = Some(idx);
                                                 ui.close_menu();
@@ -903,7 +924,7 @@ pub fn show_audio_mixer_dock(
                 RichText::new("MULTI-TRACK AUDIO MIXER")
                     .strong()
                     .size(11.5)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::text_muted()),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -935,7 +956,7 @@ pub fn show_audio_mixer_dock(
                     ui.label(
                         RichText::new("All audio devices disabled. Click '⚙ Devices' to select Desktop Audio or Microphone.")
                             .size(11.5)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                 }
                 for (idx, src) in config.audio_sources.iter_mut().enumerate() {
@@ -947,8 +968,8 @@ pub fn show_audio_mixer_dock(
                     };
 
                     egui::Frame::new()
-                        .fill(theme::BG_CARD)
-                        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                        .fill(theme::bg_card())
+                        .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(egui::Margin::symmetric(8, 6))
                         .show(ui, |ui| {
@@ -962,7 +983,7 @@ pub fn show_audio_mixer_dock(
                                 let dot_col = if meter.active && !src.muted {
                                     theme::ACCENT_GREEN
                                 } else {
-                                    theme::TEXT_MUTED
+                                    theme::text_muted()
                                 };
                                 let (dot_rect, _) =
                                     ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
@@ -996,7 +1017,7 @@ pub fn show_audio_mixer_dock(
                                         .fill(if src.muted {
                                             theme::ACCENT_RED
                                         } else {
-                                            Color32::from_rgb(38, 48, 64)
+                                            theme::palette().widget_fill
                                         });
                                         if ui.add(mute_btn).clicked() {
                                             src.muted = !src.muted;
@@ -1009,14 +1030,14 @@ pub fn show_audio_mixer_dock(
                                                 if src.noise_gate_enabled {
                                                     Color32::WHITE
                                                 } else {
-                                                    theme::TEXT_MUTED
+                                                    theme::text_muted()
                                                 },
                                             ),
                                         )
                                         .fill(if src.noise_gate_enabled {
-                                            theme::ACCENT_PURPLE
+                                            theme::accent_secondary()
                                         } else {
-                                            theme::BG_PANEL
+                                            theme::bg_panel()
                                         });
                                         let gate_thresh = src.noise_gate_threshold_db;
                                         if ui
@@ -1038,21 +1059,22 @@ pub fn show_audio_mixer_dock(
                                             ["1", "2", "3", "4"];
                                         for t in (0..NUM_AUDIO_TRACKS).rev() {
                                             let on = src.tracks[t];
+                                            let pill_bg = if on {
+                                                theme::accent()
+                                            } else {
+                                                theme::bg_panel()
+                                            };
                                             let pill = egui::Button::new(
                                                 RichText::new(TRACK_NUMS[t])
                                                     .size(10.0)
                                                     .strong()
                                                     .color(if on {
-                                                        Color32::from_rgb(10, 15, 22)
+                                                        theme::contrast_text(pill_bg)
                                                     } else {
-                                                        theme::TEXT_MUTED
+                                                        theme::text_muted()
                                                     }),
                                             )
-                                            .fill(if on {
-                                                theme::ACCENT_CYAN
-                                            } else {
-                                                theme::BG_PANEL
-                                            })
+                                            .fill(pill_bg)
                                             .min_size(Vec2::new(18.0, 18.0));
 
                                             let track_name = track_names[t].as_str();
@@ -1076,7 +1098,7 @@ pub fn show_audio_mixer_dock(
                                 egui::Label::new(
                                     RichText::new(device_subtitle)
                                         .size(10.0)
-                                        .color(theme::TEXT_MUTED),
+                                        .color(theme::text_muted()),
                                 )
                                 .truncate(),
                             );
@@ -1112,7 +1134,7 @@ pub fn show_audio_mixer_dock(
                                     RichText::new(db_text.as_ref())
                                         .monospace()
                                         .size(11.0)
-                                        .color(theme::TEXT_MUTED),
+                                        .color(theme::text_muted()),
                                 );
                             });
                         });
@@ -1134,7 +1156,7 @@ fn draw_stereo_vu_meter(ui: &mut egui::Ui, meter: &AudioMeterLevel, muted: bool)
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter();
 
-    painter.rect_filled(rect, CornerRadius::same(3), Color32::from_rgb(11, 14, 20));
+    painter.rect_filled(rect, CornerRadius::same(3), theme::palette().extreme_bg);
 
     let bar_h = 5.0;
     let l_rect = Rect::from_min_size(Pos2::new(rect.left() + 1.0, rect.top() + 1.5), Vec2::new(rect.width() - 2.0, bar_h));
@@ -1218,7 +1240,7 @@ pub fn show_controls_dock(
             RichText::new("CONTROLS")
                 .strong()
                 .size(11.5)
-                .color(theme::TEXT_MUTED),
+                .color(theme::text_muted()),
         );
         ui.separator();
 
@@ -1234,13 +1256,13 @@ pub fn show_controls_dock(
             if stats.is_recording {
                 Color32::WHITE
             } else {
-                theme::TEXT_PRIMARY
+                theme::text_primary()
             },
         ))
         .fill(if stats.is_recording {
             theme::ACCENT_RED
         } else {
-            theme::BG_CARD
+            theme::bg_card()
         })
         .stroke(Stroke::new(
             1.2_f32,
@@ -1273,13 +1295,13 @@ pub fn show_controls_dock(
             if stats.is_replay_running {
                 Color32::from_rgb(15, 15, 15)
             } else {
-                theme::TEXT_PRIMARY
+                theme::text_primary()
             },
         ))
         .fill(if stats.is_replay_running {
             theme::ACCENT_AMBER
         } else {
-            theme::BG_CARD
+            theme::bg_card()
         })
         .stroke(Stroke::new(1.0_f32, theme::ACCENT_AMBER))
         .min_size(Vec2::new(btn_w, 30.0));
@@ -1289,7 +1311,7 @@ pub fn show_controls_dock(
             .add(rep_btn)
             .on_hover_ui(|ui| {
                 ui.label(format!(
-                    "Zero-disk RAM AV1 Replay Buffer • Hotkey: {}",
+                    "Zero-disk RAM Replay Buffer • Hotkey: {}",
                     rep_hotkey
                 ));
             })
@@ -1300,6 +1322,11 @@ pub fn show_controls_dock(
 
         // Save Replay button
         let save_enabled = stats.is_replay_running;
+        let save_bg = if save_enabled {
+            theme::accent()
+        } else {
+            theme::bg_panel()
+        };
         let save_btn = egui::Button::new(
             RichText::new(format!(
                 "💾  Save Replay  [{}]",
@@ -1308,16 +1335,12 @@ pub fn show_controls_dock(
             .strong()
             .size(12.0)
             .color(if save_enabled {
-                Color32::from_rgb(10, 18, 26)
+                theme::contrast_text(save_bg)
             } else {
-                theme::TEXT_MUTED
+                theme::text_muted()
             }),
         )
-        .fill(if save_enabled {
-            theme::ACCENT_CYAN
-        } else {
-            theme::BG_PANEL
-        })
+        .fill(save_bg)
         .min_size(Vec2::new(btn_w, 28.0));
 
         if ui.add_enabled(save_enabled, save_btn).clicked() {
@@ -1363,25 +1386,28 @@ pub fn show_controls_dock(
     action
 }
 
-/// Modal dialogs for adding Video Sources and Audio Sources
-pub fn show_add_dialogs(
+/// Detachable native OS window panel for adding a Video Source (`(config_dirty, close_requested)`).
+pub fn show_add_source_panel(
     ctx: &egui::Context,
     config: &mut AppConfig,
     dialogs: &mut PanelDialogs,
     selected_source_id: &mut Option<String>,
-) -> bool {
-    let mut dirty = false;
+) -> (bool, bool) {
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        dialogs.show_add_source = false;
+        return (false, true);
+    }
 
-    // Add Video Source Modal
-    if dialogs.show_add_source {
-        let mut open = true;
-        egui::Window::new("Add Source to Scene")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(440.0)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
+    let mut dirty = false;
+    let mut close_requested = false;
+
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::new()
+                .fill(theme::bg_deep())
+                .inner_margin(egui::Margin::same(12)),
+        )
+        .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(
                         &mut dialogs.add_source_tab,
@@ -1452,6 +1478,7 @@ pub fn show_add_dialogs(
                                     dirty = true;
                                 }
                                 dialogs.show_add_source = false;
+                                close_requested = true;
                             }
                         }
                     }
@@ -1512,6 +1539,7 @@ pub fn show_add_dialogs(
                                     dirty = true;
                                 }
                                 dialogs.show_add_source = false;
+                                close_requested = true;
                             }
                         }
                     }
@@ -1556,6 +1584,7 @@ pub fn show_add_dialogs(
                                     dirty = true;
                                 }
                                 dialogs.show_add_source = false;
+                                close_requested = true;
                             }
                         }
                     }
@@ -1594,32 +1623,48 @@ pub fn show_add_dialogs(
                                 dirty = true;
                             }
                             dialogs.show_add_source = false;
+                            close_requested = true;
                         }
                     }
                 }
-            });
-        if !open {
-            dialogs.show_add_source = false;
-        }
+        });
+
+    (dirty, close_requested)
+}
+
+/// Detachable native OS window panel for editing Source Properties (`(config_dirty, close_requested)`).
+pub fn show_edit_source_panel(
+    ctx: &egui::Context,
+    config: &mut AppConfig,
+    dialogs: &mut PanelDialogs,
+) -> (bool, bool) {
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        dialogs.edit_source = None;
+        return (false, true);
     }
 
-    // Edit Existing Source Properties Modal (preserves Filters, Transform, and Crop!)
-    if let Some(mut edit) = dialogs.edit_source.take() {
-        let mut keep_open = true;
-        let mut close_now = false;
-        let existing_kind = config
-            .active_scene()
-            .and_then(|s| s.sources.iter().find(|x| x.id == edit.source_id))
-            .map(|x| x.kind.clone());
+    let Some(mut edit) = dialogs.edit_source.take() else {
+        return (false, true);
+    };
 
-        if let Some(cur_kind) = existing_kind {
-            egui::Window::new("⚙ Source Properties")
-                .open(&mut keep_open)
-                .collapsible(false)
-                .resizable(false)
-                .default_width(460.0)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
+    let mut dirty = false;
+    let mut close_now = false;
+    let existing_kind = config
+        .active_scene()
+        .and_then(|s| s.sources.iter().find(|x| x.id == edit.source_id))
+        .map(|x| x.kind.clone());
+
+    let Some(cur_kind) = existing_kind else {
+        return (false, true);
+    };
+
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::new()
+                .fill(theme::bg_deep())
+                .inner_margin(egui::Margin::same(12)),
+        )
+        .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Source Name:");
                         ui.add(
@@ -1644,7 +1689,7 @@ pub fn show_add_dialogs(
                                     process_name, title
                                 ))
                                 .size(11.5)
-                                .color(theme::ACCENT_CYAN),
+                                .color(theme::accent()),
                             );
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
@@ -1710,7 +1755,7 @@ pub fn show_add_dialogs(
                                         ui.label(
                                             RichText::new("No matching open windows found. Click Refresh after launching your game.")
                                                 .size(11.0)
-                                                .color(theme::TEXT_MUTED),
+                                                .color(theme::text_muted()),
                                         );
                                     }
                                 });
@@ -1726,7 +1771,7 @@ pub fn show_add_dialogs(
                             ui.label(
                                 RichText::new(format!("Current monitor: {}", friendly_name))
                                     .size(11.5)
-                                    .color(theme::ACCENT_CYAN),
+                                    .color(theme::accent()),
                             );
                             ui.horizontal(|ui| {
                                 ui.label("Select Monitor:");
@@ -1785,7 +1830,7 @@ pub fn show_add_dialogs(
                     ui.label(
                         RichText::new("All GPU Filters (Sharpen / Color Correction) & Transform settings are preserved.")
                             .size(10.5)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                     ui.separator();
 
@@ -1797,7 +1842,7 @@ pub fn show_add_dialogs(
                                         .strong()
                                         .color(Color32::from_rgb(10, 18, 26)),
                                 )
-                                .fill(theme::ACCENT_CYAN),
+                                .fill(theme::accent()),
                             )
                             .clicked()
                         {
@@ -1860,22 +1905,34 @@ pub fn show_add_dialogs(
                     }
                 });
 
-            if keep_open && !close_now {
-                dialogs.edit_source = Some(edit);
-            }
-        }
+    if !close_now {
+        dialogs.edit_source = Some(edit);
     }
 
-    // Add Audio Source Modal
-    if dialogs.show_add_audio {
-        let mut open = true;
-        egui::Window::new("Add Audio Source")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(430.0)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
+    (dirty, close_now)
+}
+
+/// Detachable native OS window panel for adding an Audio Source (`(config_dirty, close_requested)`).
+pub fn show_add_audio_panel(
+    ctx: &egui::Context,
+    config: &mut AppConfig,
+    dialogs: &mut PanelDialogs,
+) -> (bool, bool) {
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        dialogs.show_add_audio = false;
+        return (false, true);
+    }
+
+    let mut dirty = false;
+    let mut close_requested = false;
+
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::new()
+                .fill(theme::bg_deep())
+                .inner_margin(egui::Margin::same(12)),
+        )
+        .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(
                         &mut dialogs.add_audio_tab,
@@ -1890,7 +1947,7 @@ pub fn show_add_dialogs(
                     ui.selectable_value(
                         &mut dialogs.add_audio_tab,
                         AddAudioTab::Microphone,
-                        "🎙 Microphone",
+                        "🎤 Microphone",
                     );
                 });
                 ui.separator();
@@ -1934,6 +1991,7 @@ pub fn show_add_dialogs(
                             });
                             dirty = true;
                             dialogs.show_add_audio = false;
+                            close_requested = true;
                         }
                     }
                     AddAudioTab::DesktopDevice => {
@@ -1953,6 +2011,7 @@ pub fn show_add_dialogs(
                             });
                             dirty = true;
                             dialogs.show_add_audio = false;
+                            close_requested = true;
                         }
                         ui.separator();
                         let mut picked = None;
@@ -1979,6 +2038,7 @@ pub fn show_add_dialogs(
                             });
                             dirty = true;
                             dialogs.show_add_audio = false;
+                            close_requested = true;
                         }
                     }
                     AddAudioTab::Microphone => {
@@ -1998,6 +2058,7 @@ pub fn show_add_dialogs(
                             });
                             dirty = true;
                             dialogs.show_add_audio = false;
+                            close_requested = true;
                         }
                         ui.separator();
                         let mut picked = None;
@@ -2024,14 +2085,48 @@ pub fn show_add_dialogs(
                             });
                             dirty = true;
                             dialogs.show_add_audio = false;
+                            close_requested = true;
                         }
                     }
                 }
-            });
-        if !open {
-            dialogs.show_add_audio = false;
-        }
-    }
+        });
 
-    dirty
+    (dirty, close_requested)
+}
+
+/// Crisp vector up/down chevron small button (zero font-glyph dependency — never renders as `☐`).
+fn arrow_small_button(ui: &mut egui::Ui, up: bool, tooltip: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(22.0, 18.0), Sense::click());
+    let visuals = ui.style().interact(&resp);
+    let painter = ui.painter();
+
+    painter.rect(
+        rect,
+        CornerRadius::same(4),
+        visuals.bg_fill,
+        visuals.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+
+    let c = rect.center();
+    let dx = 3.8_f32;
+    let dy = 2.1_f32;
+    let stroke = Stroke::new(1.5_f32, visuals.fg_stroke.color);
+    let (left, tip, right) = if up {
+        (
+            Pos2::new(c.x - dx, c.y + dy),
+            Pos2::new(c.x, c.y - dy),
+            Pos2::new(c.x + dx, c.y + dy),
+        )
+    } else {
+        (
+            Pos2::new(c.x - dx, c.y - dy),
+            Pos2::new(c.x, c.y + dy),
+            Pos2::new(c.x + dx, c.y - dy),
+        )
+    };
+    painter.line_segment([left, tip], stroke);
+    painter.line_segment([tip, right], stroke);
+
+    resp.on_hover_text(tooltip).clicked()
 }

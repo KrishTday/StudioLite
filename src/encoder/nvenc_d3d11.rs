@@ -85,6 +85,7 @@ impl NvencD3D11Session {
         height: u32,
         fps: u32,
         gop_frames: u32,
+        replay_active: bool,
         video_pipe: NamedPipeWriter,
     ) -> Result<(Self, Arc<ZeroCopyEncExport>)> {
         let cfg_clone = cfg.clone();
@@ -101,6 +102,7 @@ impl NvencD3D11Session {
                     height,
                     fps,
                     gop_frames,
+                    replay_active,
                     video_pipe,
                     submit_tx_worker,
                     submit_rx,
@@ -431,6 +433,7 @@ fn run_nvenc_worker(
     height: u32,
     fps: u32,
     gop_frames: u32,
+    replay_active: bool,
     video_pipe: NamedPipeWriter,
     submit_tx: Sender<GpuEncodeMsg>,
     submit_rx: Receiver<GpuEncodeMsg>,
@@ -488,9 +491,18 @@ fn run_nvenc_worker(
         return;
     }
 
-    let init_res =
-        init_av1_encoder(&lib.fns, encoder, &d3d_device, &cfg, width, height, fps, gop_frames);
-    let (mut slots, effective_lookahead) = match init_res {
+    let init_res = init_av1_encoder(
+        &lib.fns,
+        encoder,
+        &d3d_device,
+        &cfg,
+        width,
+        height,
+        fps,
+        gop_frames,
+        replay_active,
+    );
+    let (mut slots, effective_lookahead, vbr_max_kbps) = match init_res {
         Ok(v) => v,
         Err(e) => {
             if let Some(destroy) = lib.fns.nvEncDestroyEncoder {
@@ -533,12 +545,14 @@ fn run_nvenc_worker(
     });
 
     log::info!(
-        "Direct zero-copy D3D11 NVENC AV1 active ({}x{} @ {} FPS, {} shared slots, lookahead={}, 0 transfer copies!)",
+        "Direct zero-copy D3D11 NVENC AV1 active ({}x{} @ {} FPS, {} shared slots, lookahead={}, cq={}, vbr_cap={} kbps, 0 transfer copies!)",
         width,
         height,
         fps,
         slot_count,
-        effective_lookahead
+        effective_lookahead,
+        cfg.encoder.cq_level,
+        vbr_max_kbps
     );
     let _ = init_tx.send(Ok(export));
 
@@ -599,9 +613,11 @@ fn run_nvenc_worker(
                 let slice = unsafe {
                     std::slice::from_raw_parts(lock_params.bitstreamBufferPtr as *const u8, size)
                 };
+                let mut hdr = [0u8; 12];
+                hdr[..4].copy_from_slice(&(size as u32).to_le_bytes());
+                hdr[4..12].copy_from_slice(&ts.to_le_bytes());
                 let mut buf = video_pipe.acquire_buffer(12 + size);
-                buf.extend_from_slice(&(size as u32).to_le_bytes());
-                buf.extend_from_slice(&ts.to_le_bytes());
+                buf.extend_from_slice(&hdr);
                 buf.extend_from_slice(slice);
                 if !video_pipe.try_send(buf) && video_pipe.is_broken() {
                     broken.store(true, Ordering::Relaxed);
@@ -959,7 +975,8 @@ fn init_av1_encoder(
     height: u32,
     fps: u32,
     gop_frames: u32,
-) -> Result<(Vec<NvencSlot>, usize)> {
+    replay_active: bool,
+) -> Result<(Vec<NvencSlot>, usize, u32)> {
     let get_preset = fns
         .nvEncGetEncodePresetConfigEx
         .ok_or_else(|| anyhow!("nvEncGetEncodePresetConfigEx missing"))?;
@@ -1010,12 +1027,23 @@ fn init_av1_encoder(
     let mut rc_bits = rc.bitfields;
 
     // Disable CUDA lookahead & multipass in ConstQP (QP is fixed — they waste GPU shaders & VRAM!)
+    let mut vbr_max_kbps: u32 = 0;
     match enc.rate_control {
         RateControlMode::VbrCq => {
+            // Setting explicit maxBitRate/VBV in NVENC AV1 VBR-CQ eliminates NVIDIA's broken
+            // maxBitRate=0 level cliff (CQ<=22 unconstrained 90+ Mbps vs CQ>=23 Level 4.1 20 Mbps clamp)
+            // and guarantees the Replay Buffer's full duration fits inside its configured RAM budget!
+            vbr_max_kbps = cfg.effective_vbr_max_bitrate_kbps(width, height, fps, replay_active);
+            let max_bps = vbr_max_kbps.saturating_mul(1000);
             rc.rateControlMode = abi::NV_ENC_PARAMS_RC_VBR;
             rc.averageBitRate = 0;
-            rc.maxBitRate = 0;
-            rc.targetQuality = enc.cq_level.clamp(10, 51) as u8;
+            rc.maxBitRate = max_bps;
+            // CRITICAL: Leave vbvBufferSize = 0 & vbvInitialDelay = 0 in VBR-CQ mode!
+            // Non-zero VBV with averageBitRate=0 causes NVENC AV1 to saturate maxBitRate even on
+            // static frames; maxBitRate alone caps spikes cleanly while calm frames stay <1 Mbps.
+            rc.vbvBufferSize = 0;
+            rc.vbvInitialDelay = 0;
+            rc.targetQuality = enc.cq_level.clamp(10, 63) as u8;
             rc.targetQualityLSB = 0;
             rc.multiPass = match enc.multipass {
                 MultipassMode::Disabled => abi::NV_ENC_MULTI_PASS_DISABLED,
@@ -1025,7 +1053,7 @@ fn init_av1_encoder(
         }
         RateControlMode::ConstQp => {
             rc.rateControlMode = abi::NV_ENC_PARAMS_RC_CONSTQP;
-            let q = ((enc.cq_level.clamp(10, 51) as u32) * 4).clamp(20, 220);
+            let q = ((enc.cq_level.clamp(10, 63) as u32) * 4).clamp(20, 250);
             rc.constQP = abi::NV_ENC_QP {
                 qpInterP: q,
                 qpInterB: q,
@@ -1198,7 +1226,7 @@ fn init_av1_encoder(
         });
     }
 
-    Ok((slots, effective_lookahead))
+    Ok((slots, effective_lookahead, vbr_max_kbps))
 }
 
 fn cleanup_nvenc_slots(

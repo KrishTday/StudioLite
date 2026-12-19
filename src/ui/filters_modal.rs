@@ -31,42 +31,60 @@ fn filter_slider(
     }
 }
 
-/// Live GPU Filter & Transform Inspector window (Sharpen + Color Correction + Crop/Transform).
-pub fn show_filters_window(
+/// Live GPU Filter & Transform Inspector rendered inside its own detachable native OS window.
+/// Returns `(config_dirty, close_requested)`.
+pub fn show_filters_panel(
     ctx: &egui::Context,
     config: &mut AppConfig,
     target_source_id: &mut Option<String>,
     runtime: &SharedRuntime,
     notifier: &HostNotifier,
-) -> bool {
+) -> (bool, bool) {
     let Some(source_id) = target_source_id.clone() else {
-        return false;
+        return (false, true);
     };
 
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *target_source_id = None;
+        return (false, true);
+    }
+
     let mut dirty = false;
-    let mut keep_open = true;
+    let mut close_requested = false;
     let canvas_w = config.video.canvas_width;
     let canvas_h = config.video.canvas_height;
     let output_dir = config.output_dir.clone();
 
-    let source_title = config
-        .active_scene()
-        .and_then(|s| s.sources.iter().find(|src| src.id == source_id))
-        .map(|src| src.name.clone())
-        .unwrap_or_else(|| "Source".to_string());
-
-    let screen = ctx.screen_rect();
-    let safe_bounds = screen.shrink2(egui::Vec2::new(16.0, 28.0));
-
-    egui::Window::new(format!("✨ GPU Filters — {}", source_title))
-        .open(&mut keep_open)
-        .collapsible(true)
-        .resizable(true)
-        .constrain_to(safe_bounds)
-        .default_width(390.0)
-        .max_height(safe_bounds.height().max(300.0))
-        .vscroll(true)
+    egui::TopBottomPanel::bottom("filters-win-footer")
+        .exact_height(40.0)
+        .frame(
+            egui::Frame::new()
+                .fill(theme::bg_panel())
+                .stroke(egui::Stroke::new(1.0_f32, theme::border_subtle()))
+                .inner_margin(egui::Margin::symmetric(12, 6)),
+        )
         .show(ctx, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let done_btn = egui::Button::new(RichText::new("Done").strong().color(Color32::WHITE))
+                    .fill(theme::selection_bg())
+                    .min_size(egui::Vec2::new(76.0, 26.0));
+                if ui.add(done_btn).clicked() {
+                    close_requested = true;
+                }
+            });
+        });
+
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::new()
+                .fill(theme::bg_deep())
+                .inner_margin(egui::Margin::same(12)),
+        )
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("filters-body-scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
             let Some(scene) = config.active_scene_mut() else {
                 return;
             };
@@ -79,7 +97,7 @@ pub fn show_filters_window(
                 ui.label(
                     RichText::new("Live GPU filters — updates Projector live.")
                         .size(11.0)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
@@ -119,7 +137,7 @@ pub fn show_filters_window(
 
             // --- 1. SHARPEN FILTER ---
             egui::Frame::new()
-                .fill(theme::BG_CARD)
+                .fill(theme::bg_card())
                 .corner_radius(egui::CornerRadius::same(6))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
@@ -155,7 +173,7 @@ pub fn show_filters_window(
                             None,
                         );
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Presets:").size(11.0).color(theme::TEXT_MUTED));
+                            ui.label(RichText::new("Presets:").size(11.0).color(theme::text_muted()));
                             for (lbl, val) in [("Subtle", 0.10), ("Crisp", 0.22), ("Strong", 0.45)] {
                                 if ui.small_button(lbl).clicked() {
                                     src.filters.sharpen.sharpness = val;
@@ -170,7 +188,7 @@ pub fn show_filters_window(
 
             // --- 2. COLOR CORRECTION FILTER ---
             egui::Frame::new()
-                .fill(theme::BG_CARD)
+                .fill(theme::bg_card())
                 .corner_radius(egui::CornerRadius::same(6))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
@@ -224,7 +242,7 @@ pub fn show_filters_window(
                         });
 
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Presets:").size(11.0).color(theme::TEXT_MUTED));
+                            ui.label(RichText::new("Presets:").size(11.0).color(theme::text_muted()));
                             if ui.small_button("Vibrant").clicked() {
                                 cc.gamma = 0.05;
                                 cc.contrast = 0.08;
@@ -253,7 +271,7 @@ pub fn show_filters_window(
 
             // --- 3. CROP & TRANSFORM ---
             egui::Frame::new()
-                .fill(theme::BG_CARD)
+                .fill(theme::bg_card())
                 .corner_radius(egui::CornerRadius::same(6))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
@@ -296,11 +314,12 @@ pub fn show_filters_window(
                         .add(egui::Slider::new(&mut t.crop_bottom, 0.0..=0.45).text("Crop Bottom"))
                         .changed();
                 });
+                });
         });
 
-    if !keep_open {
+    if close_requested {
         *target_source_id = None;
     }
 
-    dirty
+    (dirty, close_requested)
 }

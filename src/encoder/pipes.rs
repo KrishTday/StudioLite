@@ -142,8 +142,12 @@ impl NamedPipeWriter {
     pub fn acquire_buffer(&self, byte_len: usize) -> Vec<u8> {
         if let Some(mut buf) = self.pool.lock().pop() {
             buf.clear();
+            // Avoid exponential doubling AND shed oversized keyframe-spike buffers cleanly
+            if buf.capacity() > byte_len.saturating_mul(4).saturating_add(512 * 1024) {
+                return Vec::with_capacity(byte_len);
+            }
             if buf.capacity() < byte_len {
-                buf.reserve(byte_len);
+                buf.reserve_exact(byte_len);
             }
             buf
         } else {

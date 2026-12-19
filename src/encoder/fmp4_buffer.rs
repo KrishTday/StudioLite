@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::thread;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
 /// Zero-copy shared GOP fragment (moof + mdat kept separate to avoid multi-MB reallocations,
 /// wrapped in Arc so Save Replay snapshots in microseconds with 0 bytes copied).
@@ -26,6 +27,11 @@ pub struct ReplayFragment {
 impl ReplayFragment {
     pub fn byte_len(&self) -> u64 {
         (self.moof.len() + self.mdat.len()) as u64
+    }
+
+    /// True heap allocation size (prevents invisible Vec capacity bloat from bypassing `max_memory_mb`).
+    pub fn allocated_bytes(&self) -> u64 {
+        (self.moof.capacity() + self.mdat.capacity()) as u64
     }
 }
 
@@ -48,8 +54,9 @@ pub struct Fmp4StreamHub {
     pub replay_fragments: VecDeque<ReplayFragment>,
     pub replay_total_secs: f32,
     pub replay_total_bytes: u64,
-    /// Small 2-buffer pool of evicted `mdat` allocations recycled back to `run_fmp4_reader`
-    /// (eliminates ~27 GB/hr VirtualAlloc/VirtualFree & millions of kernel page faults while gaming!).
+    pub replay_allocated_bytes: u64,
+    /// Single-slot pool of evicted `mdat` allocations recycled ONLY when capacity matches tightly
+    /// (prevents exponential Vec::reserve doubling & 30MB-in-4MB capacity bloat while still avoiding page faults).
     mdat_pool: Vec<Vec<u8>>,
     recording: Option<ActiveRecordingFile>,
 }
@@ -64,18 +71,30 @@ impl Fmp4StreamHub {
             replay_fragments: VecDeque::new(),
             replay_total_secs: 0.0,
             replay_total_bytes: 0,
-            mdat_pool: Vec::with_capacity(2),
+            replay_allocated_bytes: 0,
+            mdat_pool: Vec::with_capacity(1),
             recording: None,
         }
     }
 
-    fn take_recycled_mdat(&mut self) -> Option<Vec<u8>> {
-        self.mdat_pool.pop()
+    fn take_recycled_mdat(&mut self, needed: usize) -> Option<Vec<u8>> {
+        // Keep slack <= +12.5% (128 KB .. 512 KB) so recycled Vec capacity never eats into `max_memory_mb`
+        let max_acceptable = needed.saturating_add((needed / 8).clamp(128 * 1024, 512 * 1024));
+        if let Some(pos) = self
+            .mdat_pool
+            .iter()
+            .position(|b| b.capacity() >= needed && b.capacity() <= max_acceptable)
+        {
+            Some(self.mdat_pool.swap_remove(pos))
+        } else {
+            // Drop stale mismatched pool buffer so oversized spikes never linger in RAM
+            self.mdat_pool.clear();
+            None
+        }
     }
 
     fn recycle_mdat(&mut self, mut buf: Vec<u8>) {
-        // Keep up to 2 moderate buffers (<= 64 MB) so steady-state replay eviction hits 0 page faults
-        if self.mdat_pool.len() < 2 && buf.capacity() <= 64 * 1024 * 1024 {
+        if self.mdat_pool.is_empty() && buf.capacity() <= 32 * 1024 * 1024 {
             buf.clear();
             self.mdat_pool.push(buf);
         }
@@ -87,9 +106,12 @@ impl Fmp4StreamHub {
         self.replay_max_bytes = (max_mb as u64) * 1024 * 1024;
         if !enabled {
             self.replay_fragments.clear();
+            self.replay_fragments.shrink_to_fit();
             self.replay_total_secs = 0.0;
             self.replay_total_bytes = 0;
+            self.replay_allocated_bytes = 0;
             self.mdat_pool.clear();
+            self.mdat_pool.shrink_to_fit();
         } else {
             self.evict_old_fragments();
         }
@@ -200,13 +222,15 @@ impl Fmp4StreamHub {
         // 2. Push into in-memory circular Replay Buffer if enabled (zero-copy move into Arc),
         //    or recycle the mdat buffer directly when recording without Replay Buffer!
         if self.replay_enabled {
-            self.replay_total_bytes += frag_len;
-            self.replay_total_secs += gop_secs;
-            self.replay_fragments.push_back(ReplayFragment {
+            let frag = ReplayFragment {
                 moof: Arc::new(moof),
                 mdat: Arc::new(mdat),
                 duration_secs: gop_secs,
-            });
+            };
+            self.replay_total_bytes += frag.byte_len();
+            self.replay_allocated_bytes += frag.allocated_bytes();
+            self.replay_total_secs += gop_secs;
+            self.replay_fragments.push_back(frag);
             self.evict_old_fragments();
         } else {
             self.recycle_mdat(mdat);
@@ -225,10 +249,13 @@ impl Fmp4StreamHub {
     fn evict_old_fragments(&mut self) {
         while self.replay_fragments.len() > 1
             && (self.replay_total_secs > self.replay_max_secs + 1.0
-                || self.replay_total_bytes > self.replay_max_bytes)
+                || self.replay_allocated_bytes > self.replay_max_bytes)
         {
             if let Some(old) = self.replay_fragments.pop_front() {
                 self.replay_total_bytes = self.replay_total_bytes.saturating_sub(old.byte_len());
+                self.replay_allocated_bytes = self
+                    .replay_allocated_bytes
+                    .saturating_sub(old.allocated_bytes());
                 self.replay_total_secs = (self.replay_total_secs - old.duration_secs).max(0.0);
                 // If no Save Replay thread holds a snapshot ref, recycle the already-paged Vec<u8>!
                 if let Ok(mdat_buf) = Arc::try_unwrap(old.mdat) {
@@ -269,6 +296,12 @@ pub fn run_fmp4_reader<R: Read>(
 
     let mut guard = hub.lock();
     guard.mdat_pool.clear();
+    guard.mdat_pool.shrink_to_fit();
+    guard.replay_fragments.clear();
+    guard.replay_fragments.shrink_to_fit();
+    guard.replay_total_bytes = 0;
+    guard.replay_allocated_bytes = 0;
+    guard.replay_total_secs = 0.0;
     guard.finalize_recording_now(&runtime);
 }
 
@@ -286,11 +319,8 @@ fn read_next_mp4_box<R: Read>(
 
     let alloc_box = |cap: usize| -> Vec<u8> {
         if is_mdat {
-            if let Some(mut recycled) = hub.lock().take_recycled_mdat() {
+            if let Some(mut recycled) = hub.lock().take_recycled_mdat(cap) {
                 recycled.clear();
-                if recycled.capacity() < cap {
-                    recycled.reserve(cap);
-                }
                 return recycled;
             }
         }
@@ -419,8 +449,8 @@ pub fn save_replay_snapshot_async(
                 .join(format!("Replay_{}.{}", stamp, container.extension()));
 
             match remux_from_memory(
-                &init_segment,
-                &fragments,
+                init_segment,
+                fragments,
                 &final_path,
                 container,
                 &track_titles,
@@ -510,7 +540,7 @@ fn remux_file(
     let args = build_remux_args(&input.to_string_lossy(), output, container, track_titles);
     let out = Command::new("ffmpeg")
         .args(&args)
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
         .output()
         .context("Failed to launch ffmpeg for remux")?;
 
@@ -522,8 +552,8 @@ fn remux_file(
 }
 
 fn remux_from_memory(
-    init_segment: &[u8],
-    fragments: &[ReplayFragment],
+    init_segment: Vec<u8>,
+    fragments: Vec<ReplayFragment>,
     output: &Path,
     container: ContainerFormat,
     track_titles: &[String],
@@ -534,19 +564,25 @@ fn remux_from_memory(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
         .spawn()
         .context("Failed to launch ffmpeg for replay save")?;
 
     if let Some(stdin) = child.stdin.take() {
-        let mut bw = BufWriter::with_capacity(512 * 1024, stdin);
-        let _ = bw.write_all(init_segment);
+        let mut bw = BufWriter::with_capacity(64 * 1024, stdin);
+        let _ = bw.write_all(&init_segment);
+        drop(init_segment);
+        // Consume fragments by value so evicted Arc<Vec<u8>> GOPs free immediately as they stream
+        // into FFmpeg (BEFORE +faststart rewrite runs — eliminating Save Replay RAM spikes!).
         for frag in fragments {
             if bw.write_all(&frag.moof).is_err() || bw.write_all(&frag.mdat).is_err() {
                 break;
             }
         }
         let _ = bw.flush();
+    } else {
+        drop(init_segment);
+        drop(fragments);
     }
 
     let out = child.wait_with_output()?;

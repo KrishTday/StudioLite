@@ -2,7 +2,11 @@
 name = "kestrel-rec"
 version = "0.1.0"
 edition = "2021"
-description = "Lightweight Rust AV1 screen recorder & replay buffer with GPU filters and multi-track audio mixer"
+description = "StudioLite — Lightweight Rust GPU screen recorder & zero-disk replay buffer with GPU filters and multi-track audio mixer"
+
+[[bin]]
+name = "StudioLite"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0"
@@ -41,6 +45,7 @@ features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",

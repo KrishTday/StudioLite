@@ -30,7 +30,7 @@ fn find_rc_exe() -> Option<PathBuf> {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/kestrel.ico");
+    println!("cargo:rerun-if-changed=assets/studiolite_icon.ico");
     println!("cargo:rerun-if-changed=assets/kestrel.rc");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {

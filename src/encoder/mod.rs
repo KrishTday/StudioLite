@@ -176,6 +176,7 @@ impl EncoderController {
         *guard = Some(pipe);
         self.active_flag.store(true, Ordering::Release);
         drop(guard);
+        self.runtime.wake_engine();
 
         {
             let mut stats = self.runtime.stats.write();
@@ -274,6 +275,7 @@ impl EncoderController {
         *guard = Some(pipe);
         self.active_flag.store(true, Ordering::Release);
         drop(guard);
+        self.runtime.wake_engine();
 
         {
             let mut stats = self.runtime.stats.write();
@@ -355,7 +357,7 @@ impl EncoderController {
         match snapshot {
             Ok((init, frags, secs)) => {
                 self.runtime
-                    .set_status(format!("Saving {:.0}s AV1 replay...", secs), false);
+                    .set_status(format!("Saving {:.0}s replay...", secs), false);
                 save_replay_snapshot_async(
                     init,
                     frags,
@@ -503,13 +505,18 @@ impl EncoderController {
         let mut fallback_video_pipe: Option<NamedPipeWriter> = None;
         let args: Vec<String>;
 
-        if cfg.encoder.encoder == VideoEncoderKind::NvencAv1 {
+        let use_direct_nvenc_av1 = cfg.encoder.encoder == VideoEncoderKind::NvencAv1
+            && !(cfg.encoder.rescale_enabled
+                && (cfg.encoder.rescale_width != w || cfg.encoder.rescale_height != h))
+            && cfg.encoder.custom_encoder_args.trim().is_empty();
+
+        if use_direct_nvenc_av1 {
             let v_name = format!("kestrel_ivf_{}_{}", pid, id);
             let ivf_pipe = NamedPipeWriter::create(&v_name, 256 * 1024, 32, 8)
                 .context("Failed to create AV1 IVF video named pipe")?;
             let ivf_path = ivf_pipe.pipe_path.clone();
 
-            match NvencD3D11Session::start(cfg, w, h, fps, gop_frames, ivf_pipe) {
+            match NvencD3D11Session::start(cfg, w, h, fps, gop_frames, replay_active, ivf_pipe) {
                 Ok((sess, export)) => {
                     nvenc_session = Some(sess);
                     zero_copy_export = Some(export);
@@ -520,21 +527,47 @@ impl EncoderController {
                         "Direct zero-copy D3D11 NVENC unavailable ({e:#}); falling back to FFmpeg rawvideo pipe"
                     );
                     let fb_name = format!("kestrel_v_{}_{}", pid, id);
-                    let vp = NamedPipeWriter::create(&fb_name, 16 * 1024 * 1024, 8, 4)
+                    // 24-frame queue absorbs ~400ms FFmpeg HW encoder cold-start at 4K60 with 0 drops;
+                    // max_pooled_buffers=4 frees startup burst buffers back to OS once steady-state drains.
+                    let vp = NamedPipeWriter::create(&fb_name, 16 * 1024 * 1024, 24, 4)
                         .context("Failed to create fallback video named pipe")?;
-                    args = build_ffmpeg_args(cfg, w, h, fps, gop_frames, &vp.pipe_path, &audio_pipes);
+                    args = build_ffmpeg_args(
+                        cfg,
+                        w,
+                        h,
+                        fps,
+                        gop_frames,
+                        replay_active,
+                        &vp.pipe_path,
+                        &audio_pipes,
+                    );
                     fallback_video_pipe = Some(vp);
                 }
             }
         } else {
             let v_name = format!("kestrel_v_{}_{}", pid, id);
-            let vp = NamedPipeWriter::create(&v_name, 16 * 1024 * 1024, 8, 4)
+            // 24-frame queue absorbs ~400ms FFmpeg HW encoder cold-start at 4K60 with 0 drops;
+            // max_pooled_buffers=4 frees startup burst buffers back to OS once steady-state drains.
+            let vp = NamedPipeWriter::create(&v_name, 16 * 1024 * 1024, 24, 4)
                 .context("Failed to create video named pipe")?;
-            args = build_ffmpeg_args(cfg, w, h, fps, gop_frames, &vp.pipe_path, &audio_pipes);
+            args = build_ffmpeg_args(
+                cfg,
+                w,
+                h,
+                fps,
+                gop_frames,
+                replay_active,
+                &vp.pipe_path,
+                &audio_pipes,
+            );
             fallback_video_pipe = Some(vp);
         }
 
-        log::info!("Launching FFmpeg AV1 pipeline: ffmpeg {}", args.join(" "));
+        log::info!(
+            "Launching FFmpeg {} pipeline: ffmpeg {}",
+            cfg.encoder.encoder.short_label(),
+            args.join(" ")
+        );
 
         let mut child = Command::new("ffmpeg")
             .args(&args)
@@ -696,6 +729,11 @@ fn build_ffmpeg_copy_mux_args(
         "1".to_string(),
         "-avoid_negative_ts".to_string(),
         "disabled".to_string(),
+    ]);
+    for tok in cfg.encoder.custom_muxer_args.split_whitespace() {
+        args.push(tok.to_string());
+    }
+    args.extend([
         "-f".to_string(),
         "mp4".to_string(),
         "-movflags".to_string(),
@@ -706,12 +744,14 @@ fn build_ffmpeg_copy_mux_args(
     args
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_ffmpeg_args(
     cfg: &AppConfig,
     w: u32,
     h: u32,
     fps: u32,
     gop_frames: u32,
+    replay_active: bool,
     video_pipe_path: &str,
     audio_pipes: &[(usize, NamedPipeWriter)],
 ) -> Vec<String> {
@@ -767,40 +807,80 @@ fn build_ffmpeg_args(
         args.extend(["-map".to_string(), format!("{}:a", i + 1)]);
     }
 
-    // Video encoder (RTX 50 AV1 NVENC or SVT-AV1 fallback)
+    // Optional output rescaling (OBS-style Rescale Output)
     let enc = &cfg.encoder;
+    let (mut out_w, mut out_h) = (w, h);
+    if enc.rescale_enabled {
+        let rw = (enc.rescale_width.clamp(320, 7680) / 4) * 4;
+        let rh = (enc.rescale_height.clamp(240, 4320) / 2) * 2;
+        if rw != w || rh != h {
+            out_w = rw;
+            out_h = rh;
+            args.extend([
+                "-vf".to_string(),
+                format!("scale={}:{}:flags=lanczos", rw, rh),
+            ]);
+        }
+    }
+
+    // Multi-vendor hardware & software video encoders (NVIDIA NVENC, AMD AMF, Intel QSV, CPU)
+    let br = format!("{}k", enc.bitrate_kbps.max(500));
+    let vbr_cap = format!(
+        "{}k",
+        cfg.effective_vbr_max_bitrate_kbps(out_w, out_h, fps, replay_active)
+    );
     match enc.encoder {
-        VideoEncoderKind::NvencAv1 => {
+        VideoEncoderKind::NvencAv1 | VideoEncoderKind::NvencHevc | VideoEncoderKind::NvencH264 => {
+            let codec = match enc.encoder {
+                VideoEncoderKind::NvencAv1 => "av1_nvenc",
+                VideoEncoderKind::NvencHevc => "hevc_nvenc",
+                VideoEncoderKind::NvencH264 => "h264_nvenc",
+                _ => unreachable!(),
+            };
+            let tune_arg = if enc.encoder == VideoEncoderKind::NvencH264
+                && enc.nvenc_tune == NvencTune::Uhq
+            {
+                "hq"
+            } else {
+                enc.nvenc_tune.ffmpeg_arg()
+            };
             args.extend([
                 "-c:v".to_string(),
-                "av1_nvenc".to_string(),
+                codec.to_string(),
                 "-preset".to_string(),
                 enc.nvenc_preset.ffmpeg_arg().to_string(),
                 "-tune".to_string(),
-                enc.nvenc_tune.ffmpeg_arg().to_string(),
+                tune_arg.to_string(),
             ]);
 
+            let (cq_lo, cq_hi) = enc.encoder.cq_range();
             match enc.rate_control {
                 RateControlMode::VbrCq => {
                     args.extend([
                         "-rc".to_string(),
                         "vbr".to_string(),
                         "-cq".to_string(),
-                        enc.cq_level.clamp(10, 51).to_string(),
+                        enc.cq_level.clamp(cq_lo, cq_hi).to_string(),
                         "-b:v".to_string(),
                         "0".to_string(),
+                        "-maxrate".to_string(),
+                        vbr_cap.clone(),
                     ]);
                 }
                 RateControlMode::ConstQp => {
+                    let qp = if enc.encoder.is_av1() {
+                        (enc.cq_level.clamp(cq_lo, cq_hi) * 4).clamp(20, 250)
+                    } else {
+                        enc.cq_level.clamp(cq_lo, cq_hi)
+                    };
                     args.extend([
                         "-rc".to_string(),
                         "constqp".to_string(),
                         "-qp".to_string(),
-                        enc.cq_level.clamp(10, 51).to_string(),
+                        qp.to_string(),
                     ]);
                 }
                 RateControlMode::Cbr => {
-                    let br = format!("{}k", enc.bitrate_kbps.max(500));
                     args.extend([
                         "-rc".to_string(),
                         "cbr".to_string(),
@@ -809,7 +889,7 @@ fn build_ffmpeg_args(
                         "-maxrate".to_string(),
                         br.clone(),
                         "-bufsize".to_string(),
-                        br,
+                        br.clone(),
                     ]);
                 }
             }
@@ -820,11 +900,9 @@ fn build_ffmpeg_args(
                     enc.multipass.ffmpeg_arg().to_string(),
                 ]);
             }
-
             if enc.spatial_aq {
                 args.extend(["-spatial-aq".to_string(), "1".to_string()]);
             }
-
             if enc.rc_lookahead > 0
                 && enc.nvenc_tune != NvencTune::Ll
                 && enc.nvenc_tune != NvencTune::Ull
@@ -834,23 +912,154 @@ fn build_ffmpeg_args(
                     enc.rc_lookahead.min(32).to_string(),
                 ]);
             }
+            args.extend(["-bf".to_string(), enc.b_frames.min(4).to_string()]);
 
-            if enc.ten_bit {
+            if enc.ten_bit && enc.encoder == VideoEncoderKind::NvencAv1 {
                 args.extend(["-highbitdepth".to_string(), "1".to_string()]);
+            } else if enc.ten_bit && enc.encoder == VideoEncoderKind::NvencHevc {
+                args.extend(["-profile:v".to_string(), "main10".to_string()]);
+            } else if enc.encoder == VideoEncoderKind::NvencH264 {
+                args.extend(["-profile:v".to_string(), "high".to_string()]);
             }
+        }
+        VideoEncoderKind::AmfAv1 | VideoEncoderKind::AmfHevc | VideoEncoderKind::AmfH264 => {
+            let codec = match enc.encoder {
+                VideoEncoderKind::AmfAv1 => "av1_amf",
+                VideoEncoderKind::AmfHevc => "hevc_amf",
+                VideoEncoderKind::AmfH264 => "h264_amf",
+                _ => unreachable!(),
+            };
+            args.extend([
+                "-c:v".to_string(),
+                codec.to_string(),
+                "-quality".to_string(),
+                enc.amf_quality.ffmpeg_arg().to_string(),
+            ]);
+
+            match enc.rate_control {
+                RateControlMode::VbrCq => {
+                    args.extend([
+                        "-rc".to_string(),
+                        "qvbr".to_string(),
+                        "-qvbr_quality_level".to_string(),
+                        enc.cq_level.clamp(10, 51).to_string(),
+                    ]);
+                }
+                RateControlMode::ConstQp => {
+                    let q = if enc.encoder == VideoEncoderKind::AmfAv1 {
+                        (enc.cq_level.clamp(10, 51) * 4).clamp(20, 220)
+                    } else {
+                        enc.cq_level.clamp(10, 51)
+                    };
+                    args.extend([
+                        "-rc".to_string(),
+                        "cqp".to_string(),
+                        "-qp_i".to_string(),
+                        q.to_string(),
+                        "-qp_p".to_string(),
+                        q.to_string(),
+                    ]);
+                }
+                RateControlMode::Cbr => {
+                    args.extend([
+                        "-rc".to_string(),
+                        "cbr".to_string(),
+                        "-b:v".to_string(),
+                        br.clone(),
+                        "-maxrate".to_string(),
+                        br.clone(),
+                        "-bufsize".to_string(),
+                        br.clone(),
+                    ]);
+                }
+            }
+            if enc.encoder != VideoEncoderKind::AmfHevc {
+                args.extend(["-bf".to_string(), enc.b_frames.min(3).to_string()]);
+            }
+        }
+        VideoEncoderKind::QsvAv1 | VideoEncoderKind::QsvHevc | VideoEncoderKind::QsvH264 => {
+            let codec = match enc.encoder {
+                VideoEncoderKind::QsvAv1 => "av1_qsv",
+                VideoEncoderKind::QsvHevc => "hevc_qsv",
+                VideoEncoderKind::QsvH264 => "h264_qsv",
+                _ => unreachable!(),
+            };
+            args.extend([
+                "-c:v".to_string(),
+                codec.to_string(),
+                "-preset".to_string(),
+                enc.cpu_preset.qsv_arg().to_string(),
+            ]);
+            match enc.rate_control {
+                RateControlMode::VbrCq | RateControlMode::ConstQp => {
+                    args.extend([
+                        "-global_quality".to_string(),
+                        enc.cq_level.clamp(10, 51).to_string(),
+                    ]);
+                }
+                RateControlMode::Cbr => {
+                    args.extend([
+                        "-b:v".to_string(),
+                        br.clone(),
+                        "-maxrate".to_string(),
+                        br.clone(),
+                        "-bufsize".to_string(),
+                        br.clone(),
+                    ]);
+                }
+            }
+            args.extend(["-bf".to_string(), enc.b_frames.min(4).to_string()]);
         }
         VideoEncoderKind::SvtAv1 => {
             args.extend([
                 "-c:v".to_string(),
                 "libsvtav1".to_string(),
                 "-preset".to_string(),
-                "8".to_string(),
-                "-crf".to_string(),
-                enc.cq_level.clamp(14, 55).to_string(),
+                enc.cpu_preset.svt_arg().to_string(),
+            ]);
+            if enc.rate_control == RateControlMode::Cbr {
+                args.extend(["-b:v".to_string(), br.clone()]);
+            } else {
+                args.extend([
+                    "-crf".to_string(),
+                    enc.cq_level.clamp(14, 63).to_string(),
+                ]);
+            }
+            args.extend([
                 "-svtav1-params".to_string(),
                 "fast-decode=1".to_string(),
             ]);
         }
+        VideoEncoderKind::X264 => {
+            args.extend([
+                "-c:v".to_string(),
+                "libx264".to_string(),
+                "-preset".to_string(),
+                enc.cpu_preset.x264_arg().to_string(),
+                "-profile:v".to_string(),
+                "high".to_string(),
+            ]);
+            if enc.rate_control == RateControlMode::Cbr {
+                args.extend([
+                    "-b:v".to_string(),
+                    br.clone(),
+                    "-maxrate".to_string(),
+                    br.clone(),
+                    "-bufsize".to_string(),
+                    br.clone(),
+                ]);
+            } else {
+                args.extend([
+                    "-crf".to_string(),
+                    enc.cq_level.clamp(14, 45).to_string(),
+                ]);
+            }
+            args.extend(["-bf".to_string(), enc.b_frames.min(4).to_string()]);
+        }
+    }
+
+    for tok in enc.custom_encoder_args.split_whitespace() {
+        args.push(tok.to_string());
     }
 
     // GOP alignment + BT.709 color metadata
@@ -894,6 +1103,11 @@ fn build_ffmpeg_args(
     args.extend([
         "-avoid_negative_ts".to_string(),
         "disabled".to_string(),
+    ]);
+    for tok in enc.custom_muxer_args.split_whitespace() {
+        args.push(tok.to_string());
+    }
+    args.extend([
         "-f".to_string(),
         "mp4".to_string(),
         "-movflags".to_string(),

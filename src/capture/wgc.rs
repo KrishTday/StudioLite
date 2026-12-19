@@ -92,11 +92,17 @@ pub enum WgcTarget {
     Window(isize),
 }
 
+#[derive(Debug, Clone, Copy)]
+enum WgcCtrlMsg {
+    Stop,
+    RefreshInterval,
+}
+
 pub struct WgcSession {
     latest_frame: Arc<RwLock<Option<SourceFrame>>>,
     latest_seq: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
-    stop_tx: crossbeam_channel::Sender<()>,
+    ctrl_tx: crossbeam_channel::Sender<WgcCtrlMsg>,
     alive_flag: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -143,8 +149,8 @@ impl WgcSession {
         let alive_inner = alive_flag.clone();
 
         let (init_tx, init_rx) = crossbeam_channel::bounded::<Result<()>>(1);
-        let (stop_tx, stop_rx) = crossbeam_channel::bounded::<()>(2);
-        let stop_tx_inner = stop_tx.clone();
+        let (ctrl_tx, ctrl_rx) = crossbeam_channel::bounded::<WgcCtrlMsg>(4);
+        let ctrl_tx_inner = ctrl_tx.clone();
 
         let handle = thread::Builder::new()
             .name("kestrel-wgc".to_string())
@@ -161,8 +167,8 @@ impl WgcSession {
                     frame_out,
                     seq_out,
                     stop_inner,
-                    stop_tx_inner,
-                    stop_rx,
+                    ctrl_tx_inner,
+                    ctrl_rx,
                     init_tx,
                 ) {
                     Ok(()) => {}
@@ -179,22 +185,28 @@ impl WgcSession {
                 latest_frame,
                 latest_seq,
                 stop_flag,
-                stop_tx,
+                ctrl_tx,
                 alive_flag,
                 handle: Some(handle),
             }),
             Ok(Err(e)) => {
                 stop_flag.store(true, Ordering::Relaxed);
-                let _ = stop_tx.try_send(());
+                let _ = ctrl_tx.try_send(WgcCtrlMsg::Stop);
                 let _ = handle.join();
                 Err(e)
             }
             Err(_) => {
                 stop_flag.store(true, Ordering::Relaxed);
-                let _ = stop_tx.try_send(());
+                let _ = ctrl_tx.try_send(WgcCtrlMsg::Stop);
                 Err(anyhow!("Timed out initializing Windows Graphics Capture"))
             }
         }
+    }
+
+    /// Wakes the owning WinRT MTA thread to immediately adjust WGC's `MinUpdateInterval`
+    /// when switching between paused idle (100ms), idle preview (~13ms), and active encoding (100ns).
+    pub fn notify_cap_changed(&self) {
+        let _ = self.ctrl_tx.try_send(WgcCtrlMsg::RefreshInterval);
     }
 
     #[inline]
@@ -212,7 +224,7 @@ impl WgcSession {
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
-        let _ = self.stop_tx.try_send(());
+        let _ = self.ctrl_tx.try_send(WgcCtrlMsg::Stop);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -349,6 +361,29 @@ fn create_shared_slot(
     Ok(SharedSlot { texture, surface })
 }
 
+fn desired_wgc_min_interval_ticks(cap: u32) -> i64 {
+    if cap >= 200 {
+        1 // Active encoding: unthrottled 100ns so 138/144/240 Hz G-Sync frames never beat-alias!
+    } else if cap > 0 {
+        // Idle preview: pace WinRT FrameArrived near target_fps (e.g. ~13.3ms at 60 FPS, -58% wakeups!)
+        (8_000_000i64 / (cap as i64)).clamp(10_000, 333_333)
+    } else {
+        // Preview OFF / minimized idle: 100ms (-93% background DWM/WinRT wakeups!)
+        1_000_000
+    }
+}
+
+fn apply_wgc_min_interval(session: &GraphicsCaptureSession, cap: u32) {
+    let ticks = desired_wgc_min_interval_ticks(cap);
+    if session
+        .SetMinUpdateInterval(TimeSpan { Duration: ticks })
+        .is_err()
+        && ticks == 1
+    {
+        let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 10_000 });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_wgc_loop(
     target: WgcTarget,
@@ -358,8 +393,8 @@ fn run_wgc_loop(
     latest_frame: Arc<RwLock<Option<SourceFrame>>>,
     latest_seq: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
-    stop_tx: crossbeam_channel::Sender<()>,
-    stop_rx: crossbeam_channel::Receiver<()>,
+    ctrl_tx: crossbeam_channel::Sender<WgcCtrlMsg>,
+    ctrl_rx: crossbeam_channel::Receiver<WgcCtrlMsg>,
     init_tx: crossbeam_channel::Sender<Result<()>>,
 ) -> Result<()> {
     let (d3d_device, d3d_context, d3d_context4, d3d_fence, shared_fence, winrt_device) =
@@ -414,15 +449,13 @@ fn run_wgc_loop(
 
     let _ = session.SetIsCursorCaptureEnabled(capture_cursor);
     let _ = session.SetIsBorderRequired(false);
-    // Unlock Windows 11 24H2/26H2 WGC MinUpdateInterval so G-Sync/VRR high-Hz games (e.g. 138/144 FPS)
-    // aren't throttled to ~46-48 FPS by default ~16.67ms capture pacing!
+    // Dynamically pace Windows 11 WGC MinUpdateInterval:
+    // - Active encoding (cap>=200): 100ns (unthrottled 138/144/240 Hz G-Sync capture, zero beat duplicates)
+    // - Idle preview (cap<=120): ~13ms (cuts idle WinRT FrameArrived callbacks by ~58%)
+    // - Preview OFF / minimized idle (cap==0): 100ms (cuts idle WinRT callbacks by ~93%)
     let prev_mui = session.MinUpdateInterval().ok().map(|t| t.Duration);
-    if session
-        .SetMinUpdateInterval(TimeSpan { Duration: 1 })
-        .is_err()
-    {
-        let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 10_000 }); // 1ms fallback
-    }
+    let mut last_applied_cap = fps_cap.load(Ordering::Relaxed);
+    apply_wgc_min_interval(&session, last_applied_cap);
     let cur_mui = session.MinUpdateInterval().ok().map(|t| t.Duration);
     log::info!(
         "WGC session MinUpdateInterval: default={:?} -> active={:?} (100ns ticks)",
@@ -432,11 +465,11 @@ fn run_wgc_loop(
 
     let closed_flag = Arc::new(AtomicBool::new(false));
     let closed_cb = closed_flag.clone();
-    let closed_wake = stop_tx;
+    let closed_wake = ctrl_tx;
     let closed_token = item
         .Closed(&TypedEventHandler::new(move |_, _| {
             closed_cb.store(true, Ordering::Relaxed);
-            let _ = closed_wake.try_send(());
+            let _ = closed_wake.try_send(WgcCtrlMsg::Stop);
             Ok(())
         }))
         .ok();
@@ -668,10 +701,17 @@ fn run_wgc_loop(
 
     let _ = init_tx.send(Ok(()));
 
-    // Zero-wakeup kernel wait until stop() or target window closes (replaces 100ms polling!)
+    // Zero-wakeup kernel wait until stop(), window close, or dynamic MinUpdateInterval refresh!
     while !stop_flag.load(Ordering::Relaxed) && !closed_flag.load(Ordering::Relaxed) {
-        if stop_rx.recv().is_err() {
-            break;
+        match ctrl_rx.recv() {
+            Ok(WgcCtrlMsg::RefreshInterval) => {
+                let new_cap = fps_cap.load(Ordering::Relaxed);
+                if new_cap != last_applied_cap {
+                    apply_wgc_min_interval(&session, new_cap);
+                    last_applied_cap = new_cap;
+                }
+            }
+            Ok(WgcCtrlMsg::Stop) | Err(_) => break,
         }
     }
 

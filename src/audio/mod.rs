@@ -3,7 +3,7 @@ pub mod wasapi_capture;
 
 use crate::config::{AppConfig, AudioSourceConfig, AudioSourceKind, NUM_AUDIO_TRACKS};
 use crate::state::{AudioMeterLevel, SharedRuntime};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -63,7 +63,14 @@ impl AudioMixerEngine {
             (cfg.audio_sources.clone(), mask)
         };
         let mut inner = self.inner.lock();
-        sync_inner(&mut inner, configured, track_mask, rev, &self.runtime.audio_active);
+        sync_inner(
+            &mut inner,
+            configured,
+            track_mask,
+            rev,
+            &self.runtime.audio_active,
+            &self.runtime.audio_wake,
+        );
     }
 
     /// Mix `stereo_frames` stereo f32 samples (48 kHz), overwriting caller-provided reusable track buffers
@@ -111,7 +118,14 @@ impl AudioMixerEngine {
                 }
                 (cfg.audio_sources.clone(), mask)
             };
-            sync_inner(&mut inner, configured, track_mask, rev, &self.runtime.audio_active);
+            sync_inner(
+                &mut inner,
+                configured,
+                track_mask,
+                rev,
+                &self.runtime.audio_active,
+                &self.runtime.audio_wake,
+            );
         }
 
         let active_track_mask = override_track_mask.unwrap_or(inner.active_track_mask);
@@ -155,7 +169,7 @@ impl AudioMixerEngine {
                         && e.peak_hold_l <= -59.9
                         && e.peak_hold_r <= -59.9
                         && e.last_reported_alive == e.session.is_alive()
-                        && e.session.ring.lock().is_empty()
+                        && e.session.ring_len.load(Ordering::Acquire) == 0
                 })
             });
             if all_settled_silent {
@@ -169,6 +183,9 @@ impl AudioMixerEngine {
         let buf = &mut scratch_buf[..floats_needed];
         let mut any_audible = false;
         let mut track_has_audio = [false; NUM_AUDIO_TRACKS];
+        // Upper bound on per-track peak amplitude via triangle inequality (|a+b| <= |a|+|b|):
+        // skips the entire soft-clipper scan when mathematically guaranteed <= 0.95 (bit-exact!).
+        let mut track_peak_bound = [0.0f32; NUM_AUDIO_TRACKS];
 
         // Skip acquiring `audio_meters.write()` completely when UI is minimized/hidden!
         let mut meters = if ui_visible {
@@ -186,7 +203,9 @@ impl AudioMixerEngine {
                 continue;
             };
 
-            let avail = {
+            let avail = if entry.session.ring_len.load(Ordering::Acquire) == 0 {
+                0
+            } else {
                 let mut q = entry.session.ring.lock();
                 let max_backlog = 7_200 * 2;
                 if q.len() > max_backlog {
@@ -204,6 +223,7 @@ impl AudioMixerEngine {
                     }
                     q.drain(..avail);
                 }
+                entry.session.ring_len.store(q.len(), Ordering::Release);
                 avail
             };
 
@@ -212,8 +232,8 @@ impl AudioMixerEngine {
                 if !produce_tracks || avail == 0 || cfg_src.muted || cfg_src.volume_db <= -59.5 {
                     continue;
                 }
-                let gain = if cfg_src.noise_gate_enabled {
-                    let mut raw_peak = 0.0f32;
+                let mut raw_peak = 0.0f32;
+                let (gain, source_peak) = if cfg_src.noise_gate_enabled {
                     for &s in &buf[..avail] {
                         raw_peak = raw_peak.max(s.abs());
                     }
@@ -224,14 +244,17 @@ impl AudioMixerEngine {
                     };
                     let coeff = if target > entry.gate_gain { 0.45 } else { 0.12 };
                     entry.gate_gain += (target - entry.gate_gain) * coeff;
-                    if raw_peak <= 1e-6 {
+                    let g = if raw_peak <= 1e-6 {
                         0.0
                     } else {
                         db_to_linear(cfg_src.volume_db) * entry.gate_gain
-                    }
+                    };
+                    (g, raw_peak * g)
                 } else {
                     entry.gate_gain = 1.0;
-                    db_to_linear(cfg_src.volume_db)
+                    let g = db_to_linear(cfg_src.volume_db);
+                    // Track conservative peak bound (1.0 * g) without an extra scan when gate is off
+                    (g, g)
                 };
 
                 if gain > 0.0 {
@@ -241,6 +264,7 @@ impl AudioMixerEngine {
                             if *enabled && (active_track_mask & (1u8 << t_idx)) != 0 {
                                 let first_writer = !track_has_audio[t_idx];
                                 track_has_audio[t_idx] = true;
+                                track_peak_bound[t_idx] += source_peak;
                                 let base = track_base[t_idx];
                                 let dst = &mut tracks[t_idx][base..base + avail];
                                 if (gain - 1.0).abs() < 1e-5 {
@@ -297,13 +321,24 @@ impl AudioMixerEngine {
                 continue;
             }
 
-            let mut raw_peak = 0.0f32;
-            for &s in &buf[..avail] {
-                raw_peak = raw_peak.max(s.abs());
+            // Single-pass bounds-check-free stereo peak & RMS scan (cuts memory traffic in half!)
+            let active_frames = (avail / 2).min(stereo_frames);
+            let mut raw_peak_l = 0.0f32;
+            let mut raw_peak_r = 0.0f32;
+            let mut raw_sq_l = 0.0f32;
+            let mut raw_sq_r = 0.0f32;
+            for pair in buf[..active_frames * 2].chunks_exact(2) {
+                let l = pair[0];
+                let r = pair[1];
+                raw_peak_l = raw_peak_l.max(l.abs());
+                raw_peak_r = raw_peak_r.max(r.abs());
+                raw_sq_l += l * l;
+                raw_sq_r += r * r;
             }
-            let raw_peak_db = linear_to_db(raw_peak);
+            let raw_peak = raw_peak_l.max(raw_peak_r);
 
             if cfg_src.noise_gate_enabled {
+                let raw_peak_db = linear_to_db(raw_peak);
                 let target = if raw_peak_db >= cfg_src.noise_gate_threshold_db {
                     1.0
                 } else {
@@ -321,25 +356,17 @@ impl AudioMixerEngine {
                 db_to_linear(cfg_src.volume_db) * entry.gate_gain
             };
 
-            let mut peak_l = 0.0f32;
-            let mut peak_r = 0.0f32;
-            let mut sq_l = 0.0f32;
-            let mut sq_r = 0.0f32;
-
-            if gain > 0.0 && raw_peak > 1e-6 {
-                let active_frames = (avail / 2).min(stereo_frames);
-                for i in 0..active_frames {
-                    let l = buf[i * 2] * gain;
-                    let r = buf[i * 2 + 1] * gain;
-                    buf[i * 2] = l;
-                    buf[i * 2 + 1] = r;
-
-                    peak_l = peak_l.max(l.abs());
-                    peak_r = peak_r.max(r.abs());
-                    sq_l += l * l;
-                    sq_r += r * r;
-                }
-            }
+            let (peak_l, peak_r, sq_l, sq_r) = if gain > 0.0 && raw_peak > 1e-6 {
+                let g2 = gain * gain;
+                (
+                    raw_peak_l * gain,
+                    raw_peak_r * gain,
+                    raw_sq_l * g2,
+                    raw_sq_r * g2,
+                )
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
 
             let n_f = stereo_frames.max(1) as f32;
             let peak_l_db = linear_to_db(peak_l);
@@ -378,13 +405,31 @@ impl AudioMixerEngine {
             if let Some(ref mut tracks) = out_tracks {
                 if gain > 0.0 && raw_peak > 1e-6 && avail > 0 {
                     let active_slice = &buf[..avail];
+                    let source_peak = peak_l.max(peak_r);
+                    let unity_gain = (gain - 1.0).abs() < 1e-5;
                     for (t_idx, enabled) in cfg_src.tracks.iter().enumerate() {
                         if *enabled && (active_track_mask & (1u8 << t_idx)) != 0 {
+                            let first_writer = !track_has_audio[t_idx];
                             track_has_audio[t_idx] = true;
+                            track_peak_bound[t_idx] += source_peak;
                             let base = track_base[t_idx];
                             let dst = &mut tracks[t_idx][base..base + avail];
-                            for (d, &s) in dst.iter_mut().zip(active_slice.iter()) {
-                                *d += s;
+                            if unity_gain {
+                                if first_writer {
+                                    dst.copy_from_slice(active_slice);
+                                } else {
+                                    for (d, &s) in dst.iter_mut().zip(active_slice.iter()) {
+                                        *d += s;
+                                    }
+                                }
+                            } else if first_writer {
+                                for (d, &s) in dst.iter_mut().zip(active_slice.iter()) {
+                                    *d = s * gain;
+                                }
+                            } else {
+                                for (d, &s) in dst.iter_mut().zip(active_slice.iter()) {
+                                    *d += s * gain;
+                                }
                             }
                         }
                     }
@@ -401,7 +446,7 @@ impl AudioMixerEngine {
 
         if let Some(tracks) = out_tracks {
             for (t_idx, track) in tracks.iter_mut().enumerate() {
-                if !track_has_audio[t_idx] {
+                if !track_has_audio[t_idx] || track_peak_bound[t_idx] <= 0.95 {
                     continue;
                 }
                 let base = track_base[t_idx];
@@ -410,6 +455,26 @@ impl AudioMixerEngine {
                         *s = s.tanh();
                     }
                 }
+            }
+        }
+    }
+
+    /// Trim any stale pre-recording backlog (>16ms) from WASAPI capture rings right before encoding
+    /// starts so video Frame 0 and audio Sample 0 stay tightly synchronized.
+    pub fn flush_rings(&self) {
+        let inner = self.inner.lock();
+        // Keep at most 1 frame (~16.7ms = 800 stereo frames = 1600 f32s) of fresh live audio
+        const MAX_KEEP_FLOATS: usize = 1600;
+        for active in inner.sources.values() {
+            if active.session.ring_len.load(Ordering::Acquire) <= MAX_KEEP_FLOATS {
+                continue;
+            }
+            let mut ring = active.session.ring.lock();
+            if ring.len() > MAX_KEEP_FLOATS {
+                let excess = ring.len() - MAX_KEEP_FLOATS;
+                let excess_even = excess & !1;
+                ring.drain(..excess_even);
+                active.session.ring_len.store(ring.len(), Ordering::Release);
             }
         }
     }
@@ -425,6 +490,7 @@ fn sync_inner(
     active_track_mask: u8,
     rev: u64,
     audio_active: &Arc<AtomicBool>,
+    audio_wake: &Arc<(Mutex<u64>, Condvar)>,
 ) {
     let wanted: HashSet<&str> = configured.iter().map(|s| s.id.as_str()).collect();
     inner.sources.retain(|id, _| wanted.contains(id.as_str()));
@@ -436,7 +502,11 @@ fn sync_inner(
         };
         if needs_restart {
             inner.sources.remove(&src.id);
-            let session = WasapiCaptureSession::start(src.kind.clone(), audio_active.clone());
+            let session = WasapiCaptureSession::start(
+                src.kind.clone(),
+                audio_active.clone(),
+                audio_wake.clone(),
+            );
             inner.sources.insert(
                 src.id.clone(),
                 ActiveAudioSource {
@@ -457,8 +527,13 @@ fn sync_inner(
     inner.cached_rev = rev;
 }
 
+#[inline]
 pub fn db_to_linear(db: f32) -> f32 {
-    10.0f32.powf(db / 20.0)
+    if db.abs() < 1e-4 {
+        1.0
+    } else {
+        10.0f32.powf(db / 20.0)
+    }
 }
 
 pub fn linear_to_db(val: f32) -> f32 {

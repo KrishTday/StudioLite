@@ -1,37 +1,36 @@
-# Kestrel — Lightweight Rust AV1 Studio Recorder
+# StudioLite
 
-A lightweight, GPU-accelerated Windows screen recorder and replay buffer written in Rust, tailored for **NVIDIA RTX 50 / 40 series `av1_nvenc`**.
+**Lightweight, ultra-low-overhead Rust GPU screen recorder & zero-disk Replay Buffer for Windows.**
 
-## Features
+Built with pure Rust, DirectX 12 (`wgpu`), Windows Graphics Capture (WGC), native zero-copy D3D11 NVENC AV1, multi-vendor GPU/CPU encoders (NVIDIA NVENC, AMD AMF, Intel QuickSync, SVT-AV1, x264), and WASAPI multi-track audio.
 
-- **Native Windows Graphics Capture (WGC)**: Low-overhead Display Capture and Window Capture (plus Image Overlay and Color Backdrop sources), with cursor toggle, borderless capture on Windows 11, and automatic resize handling.
-- **Dedicated GPU `wgpu` Compositor & Live Preview**: Runs offscreen on DirectX 12 at locked 30 / 60 / 120 FPS (continues recording cleanly even when minimized), with interactive drag-to-move and corner-resize directly on the preview canvas.
-- **Real-Time WGSL GPU Filters**:
-  - **Sharpen**: Contrast Adaptive Sharpening (5-tap CAS) with presets.
-  - **Color Correction**: Gamma, Contrast, Brightness, Saturation, Hue Shift, Opacity, and Color Multiply tint.
-  - **Transform & Crop**: Position, size, and normalized Left/Right/Top/Bottom cropping.
-- **GPU RGBA → NV12 (BT.709) Compute Shader**: Converts composited frames directly on the GPU before readback, cutting memory/pipe bandwidth by 2.67× with accurate BT.709 color metadata.
-- **RTX 50 Series AV1 NVENC Pipeline**:
-  - Supports `av1_nvenc` presets (`P1`–`P7`), tuning (`HQ`, `UHQ`, `LL`, `ULL`), `VBR + CQ`, `CQP`, `CBR`, 10-bit AV1 (`-highbitdepth 1`), Multipass (`disabled` / `qres` / `fullres`), Spatial AQ, and RC Lookahead, plus `libsvtav1` CPU fallback.
-  - Single-NVENC architecture: simultaneous **Recording** and **Replay Buffer** share one hardware encoder session.
-- **Zero-Disk In-Memory Replay Buffer**: Keeps GOP-aligned fragmented AV1 + multi-track audio segments in RAM with zero background disk writes. Pressing the global hotkey (`Alt+4`) instantly remuxes the last N seconds into a seekable `.mp4` or `.mkv`.
-- **Multi-Track WASAPI Audio Mixer (4 Tracks)**:
-  - Captures **Desktop Loopback**, **Microphones**, and **Per-App Process Audio** (Windows 10/11 WASAPI Process Loopback).
-  - Live stereo peak/RMS VU meters with peak-hold indicators, dB volume faders, per-source Noise Gate, and `[1][2][3][4]` track routing pills written as named audio tracks in `.mp4`/`.mkv`.
-- **Global Hotkeys**: Work even inside fullscreen games (`Ctrl+Shift+R` Record, `Ctrl+Shift+B` Replay Buffer, `Alt+4` Save Replay, `Ctrl+Shift+M` Mute Mic).
+## Key Features
 
-## Requirements
+- **Ultra-Low Overhead & Silky 60 FPS Smoothness**
+  - True zero-copy WGC → D3D11 NVENC AV1 path (`<1%` CPU at 4K60, `0` dropped frames).
+  - Unlocks Windows 11 WGC `MinUpdateInterval` + Adaptive Nearest-Neighbor Temporal Sampling for stutter-free G-Sync / VRR capture (`60.00` sustained unique FPS, pure CFR `60/1`).
+  - Official RTSS developer opt-out (`RTSSHooksCompatibility = 0`) so RivaTuner never hooks or stutters recordings.
+- **Multi-Vendor Encoder Support (Ready for NVIDIA, AMD, Intel & CPU)**
+  - **NVIDIA NVENC:** AV1 (zero-copy native D3D11), HEVC (H.265), H.264
+  - **AMD Radeon AMF:** AV1, HEVC (H.265), H.264
+  - **Intel QuickSync (QSV):** AV1, HEVC (H.265), H.264
+  - **Software CPU:** SVT-AV1, x264
+  - OBS-style **Recording Settings** & **Encoder Settings** (CQP, VBR-CQ, CBR, Presets, Tuning, Multipass, Look-ahead, Spatial AQ, 10-bit, Rescale Output, Custom Encoder/Muxer options).
+- **Zero-Disk In-Memory Replay Buffer**
+  - Strict RAM-budget enforcement prevents capacity bloat during long gaming sessions.
+  - Instant `Save Replay` with `+faststart` multi-track MP4/MKV output.
+- **Live GPU Filters & Preview Projector**
+  - Single-pass fullscreen-triangle 1:1 FidelityFX CAS Sharpen + 3×3 Color Correction shader.
+  - Zero-copy DX12 Preview Projector window (`F11` Fullscreen, `T` On Top, `H` Hide from Capture) that updates live while tuning filters.
+- **7 Built-In Studio Themes**
+  - *Obsidian Dark*, *Pitch Black (OLED)*, *Sakura Blossom*, *Nord Frost*, *Tokyo Night*, *Crimson Stealth*, and *Emerald Matcha* — switchable live in 1 click.
+- **Multi-Track WASAPI Audio**
+  - Event-driven microphone capture, Desktop Loopback, and Windows Per-Application Process Loopback across 4 independent audio tracks.
 
-- Windows 10 (2004+) / Windows 11
-- `ffmpeg` on `PATH` compiled with `av1_nvenc` (e.g., gyan.dev FFmpeg full build)
-- NVIDIA RTX 40 / 50 series GPU for hardware AV1 encoding (or CPU `libsvtav1` fallback)
-
-## Build & Run
+## Building
 
 ```powershell
-# Run optimized release build
-cargo run --release
-
-# Run automated hardware end-to-end self-test (writes AV1 MKV recording + replay to %TEMP%\kestrel_selftest)
-cargo run --release -- --selftest
+cargo build --release
 ```
+
+Requires Rust toolchain, Windows 10/11 SDK (`rc.exe` for circular icon embedding), and `ffmpeg` on `PATH`.

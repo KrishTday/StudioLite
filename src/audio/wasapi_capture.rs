@@ -1,12 +1,12 @@
 use crate::audio::devices::find_pid_by_process_name;
 use crate::config::AudioSourceKind;
 use anyhow::{anyhow, Context, Result};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::{implement, Interface, GUID, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::{
@@ -36,18 +36,28 @@ const MAX_RING_STEREO_FRAMES: usize = 12_000; // 250ms @ 48kHz
 
 pub struct WasapiCaptureSession {
     pub ring: Arc<Mutex<VecDeque<f32>>>,
+    /// Lock-free mirrored length of `ring`, always updated while holding `ring.lock()`.
+    pub ring_len: Arc<AtomicUsize>,
+    audio_wake: Arc<(Mutex<u64>, Condvar)>,
     stop_flag: Arc<AtomicBool>,
     alive_flag: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl WasapiCaptureSession {
-    pub fn start(kind: AudioSourceKind, audio_active: Arc<AtomicBool>) -> Self {
+    pub fn start(
+        kind: AudioSourceKind,
+        audio_active: Arc<AtomicBool>,
+        audio_wake: Arc<(Mutex<u64>, Condvar)>,
+    ) -> Self {
         let ring = Arc::new(Mutex::new(VecDeque::with_capacity(8192)));
+        let ring_len = Arc::new(AtomicUsize::new(0));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let alive_flag = Arc::new(AtomicBool::new(true));
 
         let ring_clone = ring.clone();
+        let ring_len_clone = ring_len.clone();
+        let wake_clone = audio_wake.clone();
         let stop_clone = stop_flag.clone();
         let alive_clone = alive_flag.clone();
 
@@ -57,21 +67,29 @@ impl WasapiCaptureSession {
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 }
-                while !stop_clone.load(Ordering::Relaxed) {
-                    if let Err(e) =
-                        run_capture_once(&kind, &ring_clone, &stop_clone, &audio_active)
-                    {
+                while !stop_clone.load(Ordering::Acquire) {
+                    if let Err(e) = run_capture_once(
+                        &kind,
+                        &ring_clone,
+                        &ring_len_clone,
+                        &stop_clone,
+                        &audio_active,
+                        &wake_clone,
+                    ) {
                         log::debug!("WASAPI capture ({:?}) ended/retrying: {e:#}", kind);
                     }
-                    if stop_clone.load(Ordering::Relaxed) {
+                    if stop_clone.load(Ordering::Acquire) {
                         break;
                     }
-                    // Wait before reconnecting (e.g. process not yet started or device changed)
-                    for _ in 0..20 {
-                        if stop_clone.load(Ordering::Relaxed) {
+                    // Event-driven 2s reconnect backoff (0.5 wakes/sec when target process is closed,
+                    // 0ms teardown latency on stop!).
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let (lock, cv) = &*wake_clone;
+                    let mut guard = lock.lock();
+                    while !stop_clone.load(Ordering::Acquire) {
+                        if cv.wait_until(&mut guard, deadline).timed_out() {
                             break;
                         }
-                        thread::sleep(Duration::from_millis(100));
                     }
                 }
                 alive_clone.store(false, Ordering::Relaxed);
@@ -80,6 +98,8 @@ impl WasapiCaptureSession {
 
         Self {
             ring,
+            ring_len,
+            audio_wake,
             stop_flag,
             alive_flag,
             handle,
@@ -91,7 +111,13 @@ impl WasapiCaptureSession {
     }
 
     pub fn stop(&mut self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
+        self.stop_flag.store(true, Ordering::Release);
+        {
+            let (lock, cv) = &*self.audio_wake;
+            let mut seq = lock.lock();
+            *seq = seq.wrapping_add(1);
+            cv.notify_all();
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -283,8 +309,10 @@ fn parse_wave_format(wfex: *const WAVEFORMATEX) -> Result<StreamFormat> {
 fn run_capture_once(
     kind: &AudioSourceKind,
     ring: &Arc<Mutex<VecDeque<f32>>>,
+    ring_len: &Arc<AtomicUsize>,
     stop_flag: &Arc<AtomicBool>,
     audio_active: &Arc<AtomicBool>,
+    audio_wake: &Arc<(Mutex<u64>, Condvar)>,
 ) -> Result<()> {
     let (client, stream_flags, fixed_process_fmt) = match kind {
         AudioSourceKind::DesktopLoopback { device_id, .. } => {
@@ -420,19 +448,27 @@ fn run_capture_once(
     let mut resampled: Vec<f32> = Vec::with_capacity(4096);
     let mut was_idle = false;
 
-    while !stop_flag.load(Ordering::Relaxed) {
-        // Minimized & not encoding: pause WASAPI stream (`Stop` + `Reset`) so Windows `audiodg.exe`
-        // stops pumping loopback buffers completely while idle; resumes in <1ms on hotkey or restore!
-        if !audio_active.load(Ordering::Relaxed) {
+    while !stop_flag.load(Ordering::Acquire) {
+        // Minimized & not encoding: pause WASAPI stream (`Stop` + `Reset`) and park on a kernel
+        // Condvar (0 wakes/sec while idle, <0.05ms resume on hotkey or window restore!).
+        if !audio_active.load(Ordering::Acquire) {
             if !was_idle {
-                ring.lock().clear();
+                {
+                    let mut q = ring.lock();
+                    q.clear();
+                    ring_len.store(0, Ordering::Release);
+                }
                 unsafe {
                     let _ = client.Stop();
                     let _ = client.Reset();
                 }
                 was_idle = true;
             }
-            thread::sleep(Duration::from_millis(40));
+            let (lock, cv) = &**audio_wake;
+            let mut guard = lock.lock();
+            while !audio_active.load(Ordering::Acquire) && !stop_flag.load(Ordering::Acquire) {
+                cv.wait(&mut guard);
+            }
             continue;
         }
         if was_idle {
@@ -473,9 +509,15 @@ fn run_capture_once(
                 let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0;
                 if is_silent || data_ptr.is_null() {
                     let _ = capture_client.ReleaseBuffer(num_frames);
+                    // Lock-free empty check: capture thread is the sole producer, so ring_len == 0
+                    // guarantees the ring is empty without acquiring the mutex!
+                    if ring_len.load(Ordering::Acquire) == 0 {
+                        continue;
+                    }
                     // Skip pushing explicit silence when ring is already empty — mixer pads with 0.0
                     let mut q = ring.lock();
                     if q.is_empty() {
+                        ring_len.store(0, Ordering::Release);
                         continue;
                     }
                     if fmt.sample_rate == MIXER_SAMPLE_RATE {
@@ -486,6 +528,7 @@ fn run_capture_once(
                             let excess = q.len() - max_floats;
                             q.drain(..excess);
                         }
+                        ring_len.store(q.len(), Ordering::Release);
                         continue;
                     }
                     drop(q);
@@ -510,6 +553,7 @@ fn run_capture_once(
                             let excess = q.len() - max_floats;
                             q.drain(..excess);
                         }
+                        ring_len.store(q.len(), Ordering::Release);
                     }
                     let _ = capture_client.ReleaseBuffer(num_frames);
                     continue;
@@ -534,6 +578,7 @@ fn run_capture_once(
                         let excess = q.len() - max_floats;
                         q.drain(..excess);
                     }
+                    ring_len.store(q.len(), Ordering::Release);
                 }
             }
         }

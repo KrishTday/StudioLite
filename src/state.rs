@@ -1,8 +1,8 @@
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
 
@@ -205,7 +205,6 @@ pub struct TelemetryStats {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TelemetrySnapshot {
     pub compositor_fps: f32,
-    pub compositor_frame_ms: f32,
     pub is_recording: bool,
     pub recording_started_at: Option<Instant>,
     pub is_replay_running: bool,
@@ -219,7 +218,6 @@ impl TelemetryStats {
     pub fn snapshot(&self) -> TelemetrySnapshot {
         TelemetrySnapshot {
             compositor_fps: self.compositor_fps,
-            compositor_frame_ms: self.compositor_frame_ms,
             is_recording: self.is_recording,
             recording_started_at: self.recording_started_at,
             is_replay_running: self.is_replay_running,
@@ -245,7 +243,7 @@ impl Default for TelemetryStats {
             replay_buffered_bytes: 0,
             encoded_bitrate_kbps: 0.0,
             dropped_frames: 0,
-            last_status_message: "Ready — RTX 50 AV1 NVENC".to_string(),
+            last_status_message: String::new(),
             last_status_is_error: false,
             last_saved_file: None,
         }
@@ -270,9 +268,12 @@ pub struct SharedRuntime {
     pub telemetry_seq: AtomicU64,
     pub capture_fps_cap: Arc<AtomicU32>,
     pub audio_active: Arc<AtomicBool>,
+    pub audio_wake: Arc<(Mutex<u64>, Condvar)>,
     pub has_audible_signal: AtomicBool,
     pub shutdown: AtomicBool,
     pub ui_visible: AtomicBool,
+    pub ui_focused: AtomicBool,
+    engine_wake: (Mutex<u64>, Condvar),
     hotkey_thread_id: AtomicU32,
     ui_wakeup: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
@@ -291,12 +292,74 @@ impl SharedRuntime {
             telemetry_seq: AtomicU64::new(1),
             capture_fps_cap: Arc::new(AtomicU32::new(60)),
             audio_active: Arc::new(AtomicBool::new(true)),
+            audio_wake: Arc::new((Mutex::new(0), Condvar::new())),
             has_audible_signal: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             ui_visible: AtomicBool::new(true),
+            ui_focused: AtomicBool::new(true),
+            engine_wake: (Mutex::new(0), Condvar::new()),
             hotkey_thread_id: AtomicU32::new(0),
             ui_wakeup: OnceLock::new(),
         })
+    }
+
+    /// Wake the idle compositor/engine thread immediately (zero-latency hotkey, restore, or shutdown).
+    pub fn wake_engine(&self) {
+        let (lock, cv) = &self.engine_wake;
+        let mut seq = lock.lock();
+        *seq = seq.wrapping_add(1);
+        cv.notify_all();
+    }
+
+    /// Kernel-park the idle compositor/engine thread until `should_wake()` becomes true or `max_wait` elapses.
+    /// Race-free: checks `should_wake()` while holding the wake mutex before sleeping.
+    pub fn wait_engine_idle(&self, max_wait: Duration, mut should_wake: impl FnMut() -> bool) {
+        let (lock, cv) = &self.engine_wake;
+        let mut guard = lock.lock();
+        if should_wake() {
+            return;
+        }
+        let _ = cv.wait_for(&mut guard, max_wait);
+    }
+
+    /// Update `audio_active` and immediately wake all paused WASAPI capture threads when activating.
+    pub fn set_audio_active(&self, active: bool) {
+        self.audio_active.store(active, Ordering::Release);
+        if active {
+            self.wake_audio();
+        }
+    }
+
+    /// Wake all sleeping WASAPI capture threads immediately.
+    pub fn wake_audio(&self) {
+        let (lock, cv) = &*self.audio_wake;
+        let mut seq = lock.lock();
+        *seq = seq.wrapping_add(1);
+        cv.notify_all();
+    }
+
+    pub fn set_ui_visible(&self, visible: bool) {
+        let prev = self.ui_visible.swap(visible, Ordering::AcqRel);
+        if visible && !prev {
+            self.wake_engine();
+        }
+    }
+
+    pub fn set_ui_focused(&self, focused: bool) {
+        self.ui_focused.store(focused, Ordering::Release);
+    }
+
+    pub fn set_projector_open(&self, open: bool) {
+        let prev = self.projector_open.swap(open, Ordering::AcqRel);
+        if open && !prev {
+            self.wake_engine();
+        }
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.wake_engine();
+        self.wake_audio();
     }
 
     pub fn request_screenshot(&self, output_dir: String) {
@@ -332,6 +395,7 @@ impl SharedRuntime {
         self.config_revision.fetch_add(1, Ordering::Relaxed);
         self.notify_ui_dirty();
         self.wake_hotkeys(false);
+        self.wake_engine();
     }
 
     pub fn is_shutdown(&self) -> bool {

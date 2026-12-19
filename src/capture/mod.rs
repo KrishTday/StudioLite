@@ -46,6 +46,16 @@ impl CaptureManager {
         self.frame_wakeup.wait_until(deadline, pred)
     }
 
+    /// Notifies all active WGC sessions to immediately update their WinRT `MinUpdateInterval`
+    /// whenever capture cadence switches (idle paused <-> idle preview <-> active recording).
+    pub fn notify_cap_changed(&self) {
+        for active in self.sources.values() {
+            if let ActiveSource::Wgc { session, .. } = active {
+                session.notify_cap_changed();
+            }
+        }
+    }
+
     /// Synchronize active capture sessions to match the currently visible sources in the active scene.
     pub fn sync_sources(&mut self, visible_sources: &[SourceConfig]) {
         // Zero-allocation fast-path when all visible sources are already active and unchanged

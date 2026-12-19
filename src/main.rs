@@ -22,11 +22,15 @@ pub static RTSSHooksCompatibility: u32 = 0x0000_0000;
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("kestrel_rec=info,wgpu=warn,naga=warn"),
+        env_logger::Env::default()
+            .default_filter_or("StudioLite=info,kestrel_rec=info,wgpu=warn,naga=warn"),
     )
     .init();
 
-    // Optional headless self-test CLI flag for automated end-to-end verification
+    // Optional headless self-test CLI flags for automated end-to-end verification
+    if std::env::args().any(|a| a == "--dcomp-test") {
+        return ui::dcomp_presenter::run_dcomp_selftest();
+    }
     if std::env::args().any(|a| a == "--selftest") {
         return run_headless_selftest();
     }
@@ -82,7 +86,7 @@ fn acquire_single_instance_lock() -> Option<SingleInstanceGuard> {
     use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
 
-    let name = HSTRING::from("Local\\KestrelRec_SingleInstance_Mutex");
+    let name = HSTRING::from("Local\\StudioLite_SingleInstance_Mutex");
     unsafe {
         let Ok(handle) = CreateMutexW(None, false, PCWSTR(name.as_ptr())) else {
             return None;
@@ -140,8 +144,22 @@ fn run_headless_selftest() -> Result<()> {
     use std::sync::Arc;
     use std::time::Duration;
 
-    println!("[selftest] Starting Kestrel end-to-end RTX 50 AV1 pipeline test...");
+    println!("[selftest] Starting StudioLite end-to-end GPU studio pipeline test...");
     let mut cfg = AppConfig::default();
+    if std::env::args().any(|a| a == "--hevc") {
+        cfg.encoder.encoder = crate::config::VideoEncoderKind::NvencHevc;
+    } else if std::env::args().any(|a| a == "--h264") {
+        cfg.encoder.encoder = crate::config::VideoEncoderKind::NvencH264;
+    }
+    for arg in std::env::args() {
+        match arg.as_str() {
+            "--preset=performance" => crate::config::EncoderProfilePreset::Performance.apply(&mut cfg),
+            "--preset=balanced" => crate::config::EncoderProfilePreset::Balanced.apply(&mut cfg),
+            "--preset=optimized" => crate::config::EncoderProfilePreset::Optimized.apply(&mut cfg),
+            "--preset=quality" => crate::config::EncoderProfilePreset::Quality.apply(&mut cfg),
+            _ => {}
+        }
+    }
     if std::env::args().any(|a| a == "--4k") {
         cfg.video.canvas_width = 3840;
         cfg.video.canvas_height = 2160;
@@ -219,7 +237,7 @@ fn run_headless_selftest() -> Result<()> {
         stats.last_status_message
     );
 
-    runtime.shutdown.store(true, Ordering::Relaxed);
+    runtime.request_shutdown();
     engine.join();
     audio.stop_all();
 
