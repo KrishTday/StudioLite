@@ -1,6 +1,6 @@
 # StudioLite
 
-I built StudioLite because I wanted a fast, lightweight screen recorder for Windows that doesn't eat up resources in the background while gaming. It's written in Rust using DirectX 12 (`wgpu`), Windows Graphics Capture (WGC), native zero-copy D3D11 NVENC AV1, multi-vendor GPU/CPU encoders, and WASAPI multi-track audio.
+I built StudioLite because I was tired of getting choppy 60 fps recordings in OBS Studio compared to ShadowPlay and other recorders, and I wanted something fast and lightweight that doesn't eat up resources in the background while gaming. It's written in Rust using DirectX 12 (`wgpu`), Windows Graphics Capture (WGC), native zero-copy D3D11 NVENC AV1, multi-vendor GPU/CPU encoders, and WASAPI multi-track audio.
 
 **Download:** Grab [`StudioLite-Setup-1.0.0.exe`](https://github.com/KrishTday/StudioLite/releases/latest) from the Releases page (Windows 10/11, 64-bit).
 
