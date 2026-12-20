@@ -114,7 +114,35 @@ pub fn enumerate_running_processes() -> Vec<String> {
     names.into_iter().collect()
 }
 
+#[inline]
+fn utf16_eq_ignore_ascii_case(a: &[u16], b: &[u16]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for (&ca, &cb) in a.iter().zip(b.iter()) {
+        let la = if (b'A' as u16..=b'Z' as u16).contains(&ca) {
+            ca + 32
+        } else {
+            ca
+        };
+        let lb = if (b'A' as u16..=b'Z' as u16).contains(&cb) {
+            cb + 32
+        } else {
+            cb
+        };
+        if la != lb {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn find_pid_by_process_name(target_name: &str) -> Option<u32> {
+    // Pre-encode target once (0 heap allocations inside the 250-process ToolHelp loop!)
+    let target_wide: Vec<u16> = target_name.encode_utf16().collect();
+    if target_wide.is_empty() {
+        return None;
+    }
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
         let mut entry = PROCESSENTRY32W {
@@ -124,17 +152,16 @@ pub fn find_pid_by_process_name(target_name: &str) -> Option<u32> {
         let mut found = None;
         if Process32FirstW(snap, &mut entry).is_ok() {
             loop {
-                let nul = entry
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(entry.szExeFile.len());
-                let name = OsString::from_wide(&entry.szExeFile[..nul])
-                    .to_string_lossy()
-                    .to_string();
-                if name.eq_ignore_ascii_case(target_name) && entry.th32ProcessID != 0 {
-                    found = Some(entry.th32ProcessID);
-                    break;
+                if entry.th32ProcessID != 0 {
+                    let nul = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    if utf16_eq_ignore_ascii_case(&entry.szExeFile[..nul], &target_wide) {
+                        found = Some(entry.th32ProcessID);
+                        break;
+                    }
                 }
                 if Process32NextW(snap, &mut entry).is_err() {
                     break;

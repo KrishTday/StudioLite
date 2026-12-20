@@ -105,6 +105,7 @@ pub struct KestrelApp {
     cached_cpu_label: String,
     cached_rec_time_key: u64,
     cached_rec_time_label: String,
+    cached_top_rec_label: String,
     cached_enc_stat_key: (u32, u64),
     cached_enc_stat_label: String,
     cached_replay_key: (u32, u32),
@@ -199,6 +200,7 @@ impl KestrelApp {
             cached_cpu_label: String::new(),
             cached_rec_time_key: u64::MAX,
             cached_rec_time_label: String::new(),
+            cached_top_rec_label: String::new(),
             cached_enc_stat_key: (u32::MAX, u64::MAX),
             cached_enc_stat_label: String::new(),
             cached_replay_key: (u32::MAX, u32::MAX),
@@ -515,8 +517,16 @@ impl KestrelApp {
                                     .recording_started_at
                                     .map(|t| t.elapsed().as_secs())
                                     .unwrap_or(0);
+                                if self.cached_rec_time_key != secs {
+                                    let h = secs / 3600;
+                                    let m = (secs % 3600) / 60;
+                                    let s = secs % 60;
+                                    self.cached_rec_time_label = format!("{:02}:{:02}:{:02}", h, m, s);
+                                    self.cached_top_rec_label = format!("REC  {:02}:{:02}", secs / 60, s);
+                                    self.cached_rec_time_key = secs;
+                                }
                                 ui.label(
-                                    RichText::new(format!("REC  {:02}:{:02}", secs / 60, secs % 60))
+                                    RichText::new(&self.cached_top_rec_label)
                                         .monospace()
                                         .strong()
                                         .size(11.0)
@@ -875,14 +885,17 @@ impl KestrelApp {
             }
             AuxWindowKind::AddSource => {
                 self.dialogs.show_add_source = false;
+                self.dialogs.release_source_dialog_caches();
                 self.flush_pending_config_save();
             }
             AuxWindowKind::EditSource => {
                 self.dialogs.edit_source = None;
+                self.dialogs.release_source_dialog_caches();
                 self.flush_pending_config_save();
             }
             AuxWindowKind::AddAudio => {
                 self.dialogs.show_add_audio = false;
+                self.dialogs.release_audio_dialog_caches();
                 self.flush_pending_config_save();
             }
         }

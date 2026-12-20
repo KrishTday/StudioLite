@@ -125,13 +125,12 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
 
 @fragment
 fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let dims = vec2<i32>(textureDimensions(src_tex));
-    let max_p = dims - vec2<i32>(1, 1);
-    let p = clamp(vec2<i32>(frag_pos.xy), vec2<i32>(0, 0), max_p);
-
+    // 1:1 fullscreen render target: rasterizer guarantees frag_pos.xy is strictly within [0..dims-1]
+    let p = vec2<i32>(frag_pos.xy);
     var rgb = textureLoad(src_tex, p, 0).rgb;
 
     if (u.sharpen.z > 0.5 && u.sharpen.w < -0.0001) {
+        let max_p = vec2<i32>(textureDimensions(src_tex)) - vec2<i32>(1, 1);
         let b = textureLoad(src_tex, vec2<i32>(p.x, max(p.y - 1, 0)), 0).rgb;
         let d = textureLoad(src_tex, vec2<i32>(max(p.x - 1, 0), p.y), 0).rgb;
         let f = textureLoad(src_tex, vec2<i32>(min(p.x + 1, max_p.x), p.y), 0).rgb;
@@ -178,14 +177,19 @@ struct ConvParams {
 @group(0) @binding(1) var<storage, read_write> nv12_out: array<u32>;
 @group(0) @binding(2) var<uniform> params: ConvParams;
 
+// Pre-scaled ITU-R BT.709 limited-range coefficients (single dot+add FMA per sample!)
+const Y_COEFFS: vec3<f32> = vec3<f32>(46.5594, 156.6288, 15.8118);
+const U_COEFFS: vec3<f32> = vec3<f32>(-25.664128, -86.335872, 112.0);
+const V_COEFFS: vec3<f32> = vec3<f32>(112.0, -101.730272, -10.269728);
+
 fn rgb_to_y(rgb: vec3<f32>) -> u32 {
-    let y = 16.0 + 219.0 * (0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b);
+    let y = dot(rgb, Y_COEFFS) + 16.0;
     return u32(clamp(round(y), 16.0, 235.0));
 }
 
 fn rgb_to_uv(rgb: vec3<f32>) -> vec2<u32> {
-    let u = 128.0 + 224.0 * (-0.114572 * rgb.r - 0.385428 * rgb.g + 0.500000 * rgb.b);
-    let v = 128.0 + 224.0 * (0.500000 * rgb.r - 0.454153 * rgb.g - 0.045847 * rgb.b);
+    let u = dot(rgb, U_COEFFS) + 128.0;
+    let v = dot(rgb, V_COEFFS) + 128.0;
     return vec2<u32>(
         u32(clamp(round(u), 16.0, 240.0)),
         u32(clamp(round(v), 16.0, 240.0)),

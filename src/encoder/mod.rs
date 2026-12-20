@@ -4,7 +4,7 @@ pub mod pipes;
 
 use crate::config::{
     AppConfig, AudioCodecKind, ContainerFormat, MultipassMode, NvencTune, RateControlMode,
-    VideoEncoderKind, NUM_AUDIO_TRACKS,
+    SourceKind, VideoEncoderKind, NUM_AUDIO_TRACKS,
 };
 use crate::state::SharedRuntime;
 use anyhow::{anyhow, Context, Result};
@@ -489,11 +489,12 @@ impl EncoderController {
             .map(|&t| cfg.audio_track_names[t].clone())
             .collect();
 
-        // Create audio pipes BEFORE launching FFmpeg (64 KB kernel buffer = ~170ms stereo f32 headroom)
+        // Create audio pipes BEFORE launching FFmpeg (64 KB kernel buffer = ~170ms stereo f32 headroom;
+        // 3-buffer pool handles steady-state 4-tick audio batches with zero heap bloat)
         let mut audio_pipes = Vec::with_capacity(active_tracks.len());
         for &t_idx in &active_tracks {
             let a_name = format!("kestrel_a{}_{}_{}", t_idx + 1, pid, id);
-            let p = NamedPipeWriter::create(&a_name, 64 * 1024, 32, 8)
+            let p = NamedPipeWriter::create(&a_name, 64 * 1024, 16, 3)
                 .with_context(|| format!("Failed to create audio track {} pipe", t_idx + 1))?;
             audio_pipes.push((t_idx, p));
         }
@@ -512,11 +513,21 @@ impl EncoderController {
 
         if use_direct_nvenc_av1 {
             let v_name = format!("kestrel_ivf_{}_{}", pid, id);
-            let ivf_pipe = NamedPipeWriter::create(&v_name, 256 * 1024, 32, 8)
+            let ivf_pipe = NamedPipeWriter::create(&v_name, 256 * 1024, 16, 3)
                 .context("Failed to create AV1 IVF video named pipe")?;
             let ivf_path = ivf_pipe.pipe_path.clone();
 
-            match NvencD3D11Session::start(cfg, w, h, fps, gop_frames, replay_active, ivf_pipe) {
+            let defer_slots = scene_is_direct_wgc_candidate(cfg, w, h);
+            match NvencD3D11Session::start(
+                cfg,
+                w,
+                h,
+                fps,
+                gop_frames,
+                replay_active,
+                defer_slots,
+                ivf_pipe,
+            ) {
                 Ok((sess, export)) => {
                     nvenc_session = Some(sess);
                     zero_copy_export = Some(export);
@@ -736,8 +747,10 @@ fn build_ffmpeg_copy_mux_args(
     args.extend([
         "-f".to_string(),
         "mp4".to_string(),
+        // `+skip_trailer` prevents FFmpeg from accumulating an unbounded per-GOP `mfra/tfra` seek
+        // table in RAM during multi-hour Replay Buffer sessions (constant O(1) FFmpeg RAM!).
         "-movflags".to_string(),
-        "frag_keyframe+delay_moov+default_base_moof".to_string(),
+        "frag_keyframe+delay_moov+default_base_moof+skip_trailer".to_string(),
         "pipe:1".to_string(),
     ]);
 
@@ -1085,6 +1098,8 @@ fn build_ffmpeg_args(
                 "aac".to_string(),
                 "-aac_coder".to_string(),
                 "fast".to_string(),
+                "-threads:a".to_string(),
+                "1".to_string(),
                 "-b:a".to_string(),
                 abr,
             ]);
@@ -1093,6 +1108,8 @@ fn build_ffmpeg_args(
             args.extend([
                 "-c:a".to_string(),
                 "libopus".to_string(),
+                "-threads:a".to_string(),
+                "1".to_string(),
                 "-b:a".to_string(),
                 abr,
             ]);
@@ -1110,10 +1127,50 @@ fn build_ffmpeg_args(
     args.extend([
         "-f".to_string(),
         "mp4".to_string(),
+        // `+skip_trailer` prevents FFmpeg from accumulating an unbounded per-GOP `mfra/tfra` seek
+        // table in RAM during multi-hour Replay Buffer sessions (constant O(1) FFmpeg RAM!).
         "-movflags".to_string(),
-        "frag_keyframe+delay_moov+default_base_moof".to_string(),
+        "frag_keyframe+delay_moov+default_base_moof+skip_trailer".to_string(),
         "pipe:1".to_string(),
     ]);
 
     args
+}
+
+/// Pure metadata check matching `GpuCompositor::direct_wgc_candidate_idx`: returns `true`
+/// when the active scene is a single visible, unfiltered, uncropped, full-canvas WGC source,
+/// allowing `NvencD3D11Session` to defer D3D11<->D3D12 slot texture allocation (0 unused VRAM!).
+fn scene_is_direct_wgc_candidate(cfg: &AppConfig, canvas_w: u32, canvas_h: u32) -> bool {
+    let Some(scene) = cfg.active_scene() else {
+        return false;
+    };
+    let mut visible_src = None;
+    for s in &scene.sources {
+        if s.visible {
+            if visible_src.is_some() {
+                return false;
+            }
+            visible_src = Some(s);
+        }
+    }
+    let Some(src) = visible_src else {
+        return false;
+    };
+    if !matches!(src.kind, SourceKind::Display { .. } | SourceKind::Window { .. }) {
+        return false;
+    }
+    if src.filters.sharpen.enabled || src.filters.color_correction.enabled {
+        return false;
+    }
+    let t = &src.transform;
+    let cw = canvas_w as f32;
+    let ch = canvas_h as f32;
+    t.x.abs() <= 0.5
+        && t.y.abs() <= 0.5
+        && (t.width - cw).abs() <= 0.5
+        && (t.height - ch).abs() <= 0.5
+        && t.crop_left <= 1e-4
+        && t.crop_right <= 1e-4
+        && t.crop_top <= 1e-4
+        && t.crop_bottom <= 1e-4
 }

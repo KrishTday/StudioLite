@@ -429,7 +429,7 @@ fn run_wgc_loop(
     let pool = match Direct3D11CaptureFramePool::CreateFreeThreaded(
         &winrt_device,
         DirectXPixelFormat::B8G8R8A8UIntNormalized,
-        3,
+        2,
         initial_size,
     ) {
         Ok(p) => p,
@@ -661,7 +661,7 @@ fn run_wgc_loop(
                                     let _ = pool_ref.Recreate(
                                         &dev,
                                         DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                                        3,
+                                        2,
                                         sz,
                                     );
                                 }
@@ -684,7 +684,7 @@ fn run_wgc_loop(
                 let _ = pool_ref.Recreate(
                     &dev,
                     DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                    3,
+                    2,
                     sz,
                 );
             }
@@ -709,6 +709,21 @@ fn run_wgc_loop(
                 if new_cap != last_applied_cap {
                     apply_wgc_min_interval(&session, new_cap);
                     last_applied_cap = new_cap;
+                    // When paused idle (minimized or Preview OFF & not encoding), release all 4
+                    // shared VRAM textures (33 MB @ 1080p / 132 MB @ 4K) if none are in flight in NVENC!
+                    if new_cap == 0 {
+                        *latest_frame.write() = None;
+                        let mut guard = state.lock();
+                        if guard.slots.as_ref().is_some_and(|slots| {
+                            slots
+                                .iter()
+                                .all(|s| s.surface.nvenc_in_use.load(Ordering::Acquire) == 0)
+                        }) {
+                            guard.slots = None;
+                            guard.slot_size = (0, 0);
+                            guard.slot_idx = 0;
+                        }
+                    }
                 }
             }
             Ok(WgcCtrlMsg::Stop) | Err(_) => break,
@@ -718,6 +733,12 @@ fn run_wgc_loop(
     let _ = pool.RemoveFrameArrived(frame_token);
     if let Some(tok) = closed_token {
         let _ = item.RemoveClosed(tok);
+    }
+    *latest_frame.write() = None;
+    {
+        let mut guard = state.lock();
+        guard.slots = None;
+        guard.slot_size = (0, 0);
     }
     let _ = session.Close();
     let _ = pool.Close();

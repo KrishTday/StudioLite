@@ -190,6 +190,30 @@ impl PanelDialogs {
         self.show_add_audio = true;
         self.just_opened_add_audio = true;
     }
+
+    pub fn release_source_dialog_caches(&mut self) {
+        if !self.show_add_source && self.edit_source.is_none() {
+            self.cached_monitors.clear();
+            self.cached_monitors.shrink_to_fit();
+            self.cached_windows.clear();
+            self.cached_windows.shrink_to_fit();
+            self.window_search.clear();
+            self.window_search.shrink_to_fit();
+        }
+    }
+
+    pub fn release_audio_dialog_caches(&mut self) {
+        if !self.show_add_audio {
+            self.cached_render_devs.clear();
+            self.cached_render_devs.shrink_to_fit();
+            self.cached_capture_devs.clear();
+            self.cached_capture_devs.shrink_to_fit();
+            self.cached_processes.clear();
+            self.cached_processes.shrink_to_fit();
+            self.process_search.clear();
+            self.process_search.shrink_to_fit();
+        }
+    }
 }
 
 /// Dock 1: Scenes list
@@ -382,19 +406,19 @@ pub fn show_scenes_dock(
                         switch_to = Some(scene.id.clone());
                     }
 
-                    let scene_id = scene.id.clone();
-                    let scene_name = scene.name.clone();
+                    let scene_id = scene.id.as_str();
+                    let scene_name = scene.name.as_str();
                     resp.context_menu(|ui| {
                         ui.set_min_width(165.0);
                         ui.label(
-                            RichText::new(&scene_name)
+                            RichText::new(scene_name)
                                 .strong()
                                 .size(12.0)
                                 .color(theme::accent()),
                         );
                         ui.separator();
                         if ui.button("Rename Scene").clicked() {
-                            rename_req = Some((scene_id.clone(), scene_name.clone()));
+                            rename_req = Some((scene_id.to_string(), scene_name.to_string()));
                             ui.close_menu();
                         }
                         if ui.button("Duplicate Scene").clicked() {
@@ -415,7 +439,7 @@ pub fn show_scenes_dock(
                                 .button(RichText::new("🗑  Delete Scene").color(theme::ACCENT_RED))
                                 .clicked()
                             {
-                                delete_id = Some(scene_id.clone());
+                                delete_id = Some(scene_id.to_string());
                                 ui.close_menu();
                             }
                         }
@@ -503,7 +527,7 @@ pub fn show_sources_dock(
                 {
                     dialogs.open_add_source();
                 }
-                if let Some(sel) = selected_source_id.clone() {
+                if let Some(sel) = selected_source_id.as_deref() {
                     if ui
                         .small_button("⚙ Edit")
                         .on_hover_text("Edit Selected Source Properties (change window/monitor/cursor)")
@@ -522,7 +546,7 @@ pub fn show_sources_dock(
                         .on_hover_text("Fit Selected Source to Canvas (Ctrl+F)")
                         .clicked()
                     {
-                        let native = runtime.source_native_sizes.read().get(&sel).copied();
+                        let native = runtime.source_native_sizes.read().get(sel).copied();
                         if let Some(scene) = config.active_scene_mut() {
                             if let Some(src) = scene.sources.iter_mut().find(|s| s.id == sel) {
                                 crate::ui::preview::fit_source_to_screen(
@@ -1122,16 +1146,21 @@ pub fn show_audio_mixer_dock(
                                 } else if slider_resp.changed() {
                                     dirty = true;
                                 }
-                                let db_text: std::borrow::Cow<'static, str> =
-                                    if src.muted || src.volume_db <= -59.5 {
-                                        std::borrow::Cow::Borrowed("-∞ dB")
-                                    } else if src.volume_db.abs() < 0.05 {
-                                        std::borrow::Cow::Borrowed("+0.0 dB")
-                                    } else {
-                                        std::borrow::Cow::Owned(format!("{:+.1} dB", src.volume_db))
-                                    };
+                                // Zero-allocation stack-formatted dB readout
+                                let mut stack_buf = [0u8; 20];
+                                let db_str: &str = if src.muted || src.volume_db <= -59.5 {
+                                    "-∞ dB"
+                                } else if src.volume_db.abs() < 0.05 {
+                                    "+0.0 dB"
+                                } else {
+                                    use std::io::Write;
+                                    let mut cur = std::io::Cursor::new(&mut stack_buf[..]);
+                                    let _ = write!(cur, "{:+.1} dB", src.volume_db);
+                                    let len = cur.position() as usize;
+                                    std::str::from_utf8(&stack_buf[..len]).unwrap_or("+0.0 dB")
+                                };
                                 ui.label(
-                                    RichText::new(db_text.as_ref())
+                                    RichText::new(db_str)
                                         .monospace()
                                         .size(11.0)
                                         .color(theme::text_muted()),
@@ -1179,6 +1208,9 @@ fn draw_stereo_vu_meter(ui: &mut egui::Ui, meter: &AudioMeterLevel, muted: bool)
 }
 
 fn draw_single_vu_channel(painter: &egui::Painter, rect: Rect, level_db: f32, hold_db: f32) {
+    if level_db <= -59.9 && hold_db <= -59.9 {
+        return;
+    }
     let frac = ((level_db + 60.0) / 60.0).clamp(0.0, 1.0);
     let hold_frac = ((hold_db + 60.0) / 60.0).clamp(0.0, 1.0);
 

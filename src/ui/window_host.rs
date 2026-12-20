@@ -998,11 +998,13 @@ impl KestrelHost {
         };
 
         let phys = window.inner_size();
-        let presenter = match DCompPresenter::new(
+        // Double-buffered DComp presenter for auxiliary OS dialogs (-25% VRAM, 1 fewer allocator)
+        let presenter = match DCompPresenter::new_with_buffers(
             hwnd,
             &gpu.device,
             phys.width.max(1),
             phys.height.max(1),
+            2,
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -1093,8 +1095,8 @@ impl KestrelHost {
                 return;
             };
             let aw = &mut self.aux_windows[idx];
-            if aw.presenter.width() == 0
-                || aw.presenter.height() == 0
+            if aw.presenter.width() <= 1
+                || aw.presenter.height() <= 1
                 || aw.window.is_minimized().unwrap_or(false)
             {
                 return;
@@ -1260,8 +1262,8 @@ impl KestrelHost {
             let Some(ref gpu) = self.gpu else {
                 return;
             };
-            if gpu.presenter.width() == 0
-                || gpu.presenter.height() == 0
+            if gpu.presenter.width() <= 1
+                || gpu.presenter.height() <= 1
                 || gpu.window.is_minimized().unwrap_or(false)
             {
                 return;
@@ -1523,6 +1525,9 @@ impl ApplicationHandler<HostEvent> for KestrelHost {
                                 }
                             }
                             aw.dirty = true;
+                        } else if aw.presenter.width() > 1 || aw.presenter.height() > 1 {
+                            // Park minimized aux window swapchain at 1x1 to immediately release VRAM!
+                            let _ = aw.presenter.resize(&gpu.device, 1, 1);
                         }
                     }
                 }
@@ -1700,6 +1705,13 @@ impl ApplicationHandler<HostEvent> for KestrelHost {
                     if size.width == 0 || size.height == 0 {
                         self.is_minimized = true;
                         vis_changed = true;
+                        // Park main DirectComposition swapchain + UI target at 1x1 while minimized
+                        // to immediately release 16–132 MB of VRAM & UI mesh RAM during gaming!
+                        if gpu.presenter.width() > 1 || gpu.presenter.height() > 1 {
+                            let _ = gpu.presenter.resize(&gpu.device, 1, 1);
+                        }
+                        self.cached_primitives.clear();
+                        self.cached_primitives.shrink_to_fit();
                     } else {
                         self.is_minimized = false;
                         self.is_occluded = false;

@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-const BUFFER_COUNT: u32 = 3;
+const DEFAULT_BUFFER_COUNT: u32 = 3;
 pub const UI_SURFACE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
 
 /// Native DirectComposition (`CreateSwapChainForComposition`) DX12 presenter for StudioLite's main window.
@@ -37,11 +37,12 @@ pub const UI_SURFACE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Uno
 pub struct DCompPresenter {
     width: u32,
     height: u32,
+    buffer_count: u32,
     ui_target_tex: wgpu::Texture,
     ui_target_view: wgpu::TextureView,
     ui_target_raw: ID3D12Resource,
 
-    // DX12 copy command machinery (3 allocators = 1 per swapchain backbuffer, zero stalls!)
+    // DX12 copy command machinery (1 allocator per swapchain backbuffer, zero stalls!)
     raw_queue: ID3D12CommandQueue,
     allocators: Vec<ID3D12CommandAllocator>,
     cmd_list: ID3D12GraphicsCommandList,
@@ -49,7 +50,7 @@ pub struct DCompPresenter {
     fence: ID3D12Fence,
     fence_event: HANDLE,
     fence_seq: u64,
-    slot_fences: [u64; BUFFER_COUNT as usize],
+    slot_fences: Vec<u64>,
 
     // Swapchain & backbuffers (drop BEFORE dcomp visual/target/device!)
     buffers: Vec<ID3D12Resource>,
@@ -69,8 +70,19 @@ impl DCompPresenter {
         width: u32,
         height: u32,
     ) -> Result<Self> {
+        Self::new_with_buffers(hwnd, wgpu_device, width, height, DEFAULT_BUFFER_COUNT)
+    }
+
+    pub fn new_with_buffers(
+        hwnd: HWND,
+        wgpu_device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        buffer_count: u32,
+    ) -> Result<Self> {
         let w = width.max(1);
         let h = height.max(1);
+        let buffer_count = buffer_count.clamp(2, 3);
 
         let (raw_device, raw_queue): (ID3D12Device, ID3D12CommandQueue) = unsafe {
             wgpu_device
@@ -95,7 +107,7 @@ impl DCompPresenter {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFER_COUNT,
+                BufferCount: buffer_count,
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
@@ -109,7 +121,7 @@ impl DCompPresenter {
                 .cast()
                 .context("IDXGISwapChain1 -> IDXGISwapChain3 cast failed")?;
             swap_chain
-                .SetMaximumFrameLatency(2)
+                .SetMaximumFrameLatency((buffer_count - 1).max(1))
                 .context("SetMaximumFrameLatency failed")?;
             let waitable = swap_chain.GetFrameLatencyWaitableObject();
 
@@ -132,16 +144,16 @@ impl DCompPresenter {
                 .Commit()
                 .context("IDCompositionDevice::Commit failed")?;
 
-            let mut buffers = Vec::with_capacity(BUFFER_COUNT as usize);
-            for i in 0..BUFFER_COUNT {
+            let mut buffers = Vec::with_capacity(buffer_count as usize);
+            for i in 0..buffer_count {
                 let buf: ID3D12Resource = swap_chain
                     .GetBuffer(i)
                     .with_context(|| format!("IDXGISwapChain3::GetBuffer({i}) failed"))?;
                 buffers.push(buf);
             }
 
-            let mut allocators = Vec::with_capacity(BUFFER_COUNT as usize);
-            for i in 0..BUFFER_COUNT {
+            let mut allocators = Vec::with_capacity(buffer_count as usize);
+            for i in 0..buffer_count {
                 let alloc: ID3D12CommandAllocator = raw_device
                     .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
                     .with_context(|| format!("CreateCommandAllocator({i}) failed"))?;
@@ -166,12 +178,13 @@ impl DCompPresenter {
                 "DirectComposition DX12 presenter initialized ({}x{}, {} backbuffers, VRR-lock-free)",
                 w,
                 h,
-                BUFFER_COUNT
+                buffer_count
             );
 
             Ok(Self {
                 width: w,
                 height: h,
+                buffer_count,
                 ui_target_tex,
                 ui_target_view,
                 ui_target_raw,
@@ -182,7 +195,7 @@ impl DCompPresenter {
                 fence,
                 fence_event,
                 fence_seq: 0,
-                slot_fences: [0; BUFFER_COUNT as usize],
+                slot_fences: vec![0; buffer_count as usize],
                 buffers,
                 waitable,
                 swap_chain,
@@ -220,7 +233,7 @@ impl DCompPresenter {
         unsafe {
             self.swap_chain
                 .ResizeBuffers(
-                    BUFFER_COUNT,
+                    self.buffer_count,
                     w,
                     h,
                     DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -228,7 +241,7 @@ impl DCompPresenter {
                 )
                 .context("DComp IDXGISwapChain3::ResizeBuffers failed")?;
 
-            for i in 0..BUFFER_COUNT {
+            for i in 0..self.buffer_count {
                 let buf: ID3D12Resource = self
                     .swap_chain
                     .GetBuffer(i)
@@ -485,6 +498,8 @@ pub fn run_dcomp_selftest() -> Result<()> {
             presenter.copy_and_present();
         }
 
+        // Simulate minimize (1x1 VRAM park) -> restore (640x480)
+        presenter.resize(&device, 1, 1)?;
         presenter.resize(&device, 640, 480)?;
         for _ in 0..5u32 {
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -516,7 +531,41 @@ pub fn run_dcomp_selftest() -> Result<()> {
         device.poll(wgpu::Maintain::Wait);
         drop(presenter);
         device.poll(wgpu::Maintain::Wait);
-        println!("[dcomp-selftest] PASS: DirectComposition DX12 init + 5 frames + resize(640x480) + 5 frames + clean teardown!");
+
+        // Verify double-buffered Aux window presenter (2 backbuffers, -25% VRAM)
+        let mut aux_presenter = DCompPresenter::new_with_buffers(hwnd, &device, 320, 240, 2)?;
+        for _ in 0..5u32 {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            {
+                let _rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("dcomp-aux-selftest-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: aux_presenter.target_view(),
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.03,
+                                g: 0.03,
+                                b: 0.04,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+            }
+            queue.submit(std::iter::once(enc.finish()));
+            aux_presenter.copy_and_present();
+        }
+        aux_presenter.resize(&device, 480, 360)?;
+        device.poll(wgpu::Maintain::Wait);
+        drop(aux_presenter);
+        device.poll(wgpu::Maintain::Wait);
+
+        println!("[dcomp-selftest] PASS: DirectComposition DX12 (3-buf main + 1x1 minimize/restore + 2-buf aux) clean teardown!");
         Ok(())
     })();
 

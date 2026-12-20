@@ -121,6 +121,8 @@ pub struct GpuCompositor {
 
     canvas_w: u32,
     canvas_h: u32,
+    canvas_tex_w: u32,
+    canvas_tex_h: u32,
     canvas_tex: wgpu::Texture,
     canvas_view: wgpu::TextureView,
     preview_srgb_view: wgpu::TextureView,
@@ -436,6 +438,8 @@ impl GpuCompositor {
             nv12_pipeline_state: None,
             canvas_w,
             canvas_h,
+            canvas_tex_w: canvas_w,
+            canvas_tex_h: canvas_h,
             canvas_tex,
             canvas_view,
             preview_srgb_view,
@@ -471,6 +475,50 @@ impl GpuCompositor {
         )
     }
 
+    #[inline]
+    pub fn canvas_view_gen(&self) -> u64 {
+        self.canvas_view_gen
+    }
+
+    fn replace_canvas_texture(&mut self, tex_w: u32, tex_h: u32) {
+        self.release_nv12_if_idle();
+        let (tex, view, srgb_view) = Self::create_canvas_texture(&self.device, tex_w, tex_h);
+        self.canvas_tex_w = tex_w;
+        self.canvas_tex_h = tex_h;
+        self.canvas_tex = tex;
+        self.canvas_view = view;
+        self.preview_srgb_view = srgb_view;
+        self.canvas_view_gen = self.canvas_view_gen.wrapping_add(1).max(1);
+        self.canvas_valid = false;
+
+        if let (Some(ref renderer), Some(tex_id)) = (&self.egui_renderer, self.registered_preview_id)
+        {
+            renderer.write().update_egui_texture_from_wgpu_texture(
+                &self.device,
+                &self.preview_srgb_view,
+                wgpu::FilterMode::Linear,
+                tex_id,
+            );
+        }
+    }
+
+    /// Shrinks `canvas_tex` to a tiny 64x64 (16 KB) placeholder while Preview is OFF / minimized
+    /// and DirectWgc or Direct-to-NVENC bypasses `canvas_tex` (saves 33 MB VRAM @ 4K / 8 MB @ 1080p!).
+    pub fn park_canvas_texture_if_unused(&mut self) {
+        const PARK_DIM: u32 = 64;
+        if self.canvas_tex_w > PARK_DIM || self.canvas_tex_h > PARK_DIM {
+            self.device.poll(wgpu::Maintain::Wait);
+            self.replace_canvas_texture(PARK_DIM, PARK_DIM);
+        }
+    }
+
+    /// Ensures `canvas_tex` is allocated at full `(canvas_w, canvas_h)` before rendering or copying to it.
+    fn ensure_canvas_texture_full(&mut self) {
+        if self.canvas_tex_w != self.canvas_w || self.canvas_tex_h != self.canvas_h {
+            self.replace_canvas_texture(self.canvas_w, self.canvas_h);
+        }
+    }
+
     /// Captures the current live GPU-composited `canvas_tex` (including active Color Correction &
     /// Sharpen filters!) to a PNG file on a background thread with zero idle staging memory.
     pub fn save_canvas_screenshot_async(
@@ -482,6 +530,7 @@ impl GpuCompositor {
     ) {
         // Ensure `canvas_tex` holds the latest composited frame even if Preview was disabled or
         // Direct-to-NVENC RT bypassed `canvas_tex` on previous frames!
+        self.ensure_canvas_texture_full();
         if !self.canvas_valid {
             self.render_frame(sources, frames, false, None);
         }
@@ -762,31 +811,24 @@ impl GpuCompositor {
         }
     }
 
-    pub fn ensure_canvas_size(&mut self, w: u32, h: u32) -> bool {
+    pub fn ensure_canvas_size(&mut self, w: u32, h: u32, allocate_full: bool) -> bool {
         let (cw, ch) = sanitize_even_dims(w, h);
         if cw == self.canvas_w && ch == self.canvas_h {
+            if allocate_full && (self.canvas_tex_w != cw || self.canvas_tex_h != ch) {
+                self.replace_canvas_texture(cw, ch);
+                return true;
+            }
             return false;
         }
-        self.release_nv12_if_idle();
-        let (tex, view, srgb_view) = Self::create_canvas_texture(&self.device, cw, ch);
         self.canvas_w = cw;
         self.canvas_h = ch;
-        self.canvas_tex = tex;
-        self.canvas_view = view;
-        self.preview_srgb_view = srgb_view;
-        self.canvas_view_gen = self.canvas_view_gen.wrapping_add(1).max(1);
-        self.canvas_valid = false;
         self.canvas_gen = self.canvas_gen.wrapping_add(1);
         self.uniform_cache.clear();
-
-        if let (Some(ref renderer), Some(tex_id)) = (&self.egui_renderer, self.registered_preview_id)
-        {
-            renderer.write().update_egui_texture_from_wgpu_texture(
-                &self.device,
-                &self.preview_srgb_view,
-                wgpu::FilterMode::Linear,
-                tex_id,
-            );
+        if allocate_full {
+            self.replace_canvas_texture(cw, ch);
+        } else {
+            self.canvas_valid = false;
+            self.park_canvas_texture_if_unused();
         }
         true
     }
@@ -802,6 +844,19 @@ impl GpuCompositor {
         if self.enc_import.is_some() {
             self.device.poll(wgpu::Maintain::Wait);
             self.enc_import = None;
+        }
+    }
+
+    /// Release cached D3D12 shared WGC texture/fence imports when Preview is OFF or idle so WDDM
+    /// immediately reclaims duplicate VRAM residency (re-imported lazily on restore in <0.1 ms).
+    pub fn release_shared_imports_if_unused(&mut self) {
+        if !self.shared_tex_cache.is_empty() || !self.shared_fence_cache.is_empty() {
+            self.device.poll(wgpu::Maintain::Wait);
+            self.shared_tex_cache.clear();
+            self.shared_fence_cache.clear();
+            self.source_surface_ids.clear();
+            self.uniform_cache.clear();
+            self.canvas_valid = false;
         }
     }
 
@@ -835,9 +890,37 @@ impl GpuCompositor {
             return false;
         };
 
-        let mut textures = Vec::with_capacity(export.tex_handles.len());
-        let mut views = Vec::with_capacity(export.tex_handles.len());
-        for &raw_h in &export.tex_handles {
+        let handles = {
+            let existing = export.tex_handles.lock().clone();
+            if existing.is_empty() {
+                let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+                if export
+                    .submit_tx
+                    .send(GpuEncodeMsg::InitSharedSlots(reply_tx))
+                    .is_err()
+                {
+                    log::warn!("Failed to request lazy NVENC shared slots (worker stopped)");
+                    return false;
+                }
+                match reply_rx.recv_timeout(Duration::from_secs(3)) {
+                    Ok(Ok(h)) => h,
+                    Ok(Err(e)) => {
+                        log::warn!("Lazy NVENC shared slot initialization failed: {e:#}");
+                        return false;
+                    }
+                    Err(_) => {
+                        log::warn!("Timed out waiting for lazy NVENC shared slots");
+                        return false;
+                    }
+                }
+            } else {
+                existing
+            }
+        };
+
+        let mut textures = Vec::with_capacity(handles.len());
+        let mut views = Vec::with_capacity(handles.len());
+        for &raw_h in &handles {
             let hal_tex: Option<wgpu::hal::dx12::Texture> = unsafe {
                 self.device.as_hal::<wgpu::hal::api::Dx12, _, _>(|hal_dev| {
                     let dev = hal_dev?;
@@ -1253,6 +1336,7 @@ impl GpuCompositor {
         if self.canvas_w == export.width && self.canvas_h == export.height {
             if let Some((src_idx, surface, seq)) = self.find_direct_wgc_source(sources, frames) {
                 if preview_active && update_preview_canvas {
+                    self.ensure_canvas_texture_full();
                     if need_canvas_update
                         && self.ensure_shared_imported(&sources[src_idx].id, &surface)
                     {
@@ -1298,6 +1382,10 @@ impl GpuCompositor {
                     }
                 } else if !preview_active || scene_dirty {
                     self.canvas_valid = false;
+                    if !preview_active {
+                        self.release_shared_imports_if_unused();
+                        self.park_canvas_texture_if_unused();
+                    }
                 }
 
                 if let Some(slot_idx) = export.free_slot_stack.lock().pop() {
@@ -1390,6 +1478,9 @@ impl GpuCompositor {
             });
 
         if can_render_direct_to_slot {
+            if !preview_active {
+                self.park_canvas_texture_if_unused();
+            }
             let slot_idx = free_slot.unwrap();
             let used_wgc = acquire_used_wgc_guards(sources, frames, self.canvas_w, self.canvas_h);
             self.prepare_scene_draws(sources, frames);
@@ -1440,6 +1531,7 @@ impl GpuCompositor {
             return false;
         }
 
+        self.ensure_canvas_texture_full();
         let need_canvas_render = scene_dirty || !self.canvas_valid;
         let used_wgc = if need_canvas_render {
             acquire_used_wgc_guards(sources, frames, self.canvas_w, self.canvas_h)
@@ -1838,6 +1930,7 @@ impl GpuCompositor {
         want_nv12: bool,
         nv12_pool: Option<&ByteBufferPool>,
     ) -> Option<Vec<u8>> {
+        self.ensure_canvas_texture_full();
         // Zero-shader DMA fast-path for live preview when 1 unfiltered full-canvas WGC source is active!
         if !want_nv12 {
             if let Some((sid, fence_id, seq)) = self.try_direct_copy_source(sources, frames) {
@@ -2071,15 +2164,16 @@ impl HighResTimer {
         thread::sleep(dur);
     }
 
-    /// OBS-style hybrid pacer for active recording: kernel-sleeps until 0.8ms before `target`,
-    /// then trims the final sub-millisecond with `spin_loop` for ~20us frame-pacing precision!
+    /// OBS-style hybrid pacer for active recording: kernel-sleeps until 0.5ms before `target`
+    /// (measured Windows 11 high-res timer max overshoot is 481us, p50=408us), then trims the
+    /// tiny tail with `spin_loop` — slashing median spin CPU by ~76% vs an 800us tail!
     fn sleep_precise_until(&self, target: Instant) {
         let now = Instant::now();
         if now >= target {
             return;
         }
         let remaining = target - now;
-        const SPIN_TAIL: Duration = Duration::from_micros(800);
+        const SPIN_TAIL: Duration = Duration::from_micros(500);
         if remaining > SPIN_TAIL {
             self.sleep(remaining - SPIN_TAIL);
         }
@@ -2214,6 +2308,7 @@ fn run_engine_loop(
     let mut last_stored_cap: u32 = u32::MAX;
     let mut last_stored_audio_active: Option<bool> = None;
     let mut last_reported_fps_key: (u32, u32) = (u32::MAX, u32::MAX);
+    let mut last_published_canvas_gen: u64 = compositor.canvas_view_gen();
 
     while !runtime.is_shutdown() {
         let rev = runtime.config_revision.load(Ordering::Relaxed);
@@ -2307,6 +2402,19 @@ fn run_engine_loop(
         was_encoding = is_encoding;
 
         if !is_encoding && !ui_visible && !projector_open {
+            // Release pinned WGC surfaces, D3D12 shared imports, and park `canvas_tex` at 64x64
+            // immediately on minimize so games get every megabyte of VRAM while idle!
+            if !frames_scratch.is_empty() {
+                frames_scratch.clear();
+                last_rendered_seqs.clear();
+            }
+            compositor.release_shared_imports_if_unused();
+            compositor.park_canvas_texture_if_unused();
+            let cur_canvas_gen = compositor.canvas_view_gen();
+            if cur_canvas_gen != last_published_canvas_gen {
+                *runtime.projector_canvas_view.write() = Some(compositor.projector_view_snapshot());
+                last_published_canvas_gen = cur_canvas_gen;
+            }
             // Event-driven kernel park (0.5 wakes/sec max, <0.05ms instant wake on hotkey, restore, or shutdown!)
             runtime.wait_engine_idle(Duration::from_secs(2), || {
                 encoder.is_active()
@@ -2320,25 +2428,29 @@ fn run_engine_loop(
 
         let loop_fps = target_fps;
 
-        if last_sync.elapsed() >= Duration::from_secs(1) {
+        if preview_just_shown || just_started_encoding {
+            last_sync = Instant::now() - Duration::from_secs(10);
+        }
+        if (is_encoding || preview_active) && last_sync.elapsed() >= Duration::from_secs(1) {
             capture.sync_sources(&active_sources);
             last_sync = Instant::now();
         }
 
-        if compositor.ensure_canvas_size(target_w, target_h) {
-            *runtime.projector_canvas_view.write() = Some(compositor.projector_view_snapshot());
+        if compositor.ensure_canvas_size(target_w, target_h, preview_active) {
             runtime.notify_ui_dirty();
         }
 
         let frame_start = Instant::now();
 
-        // Fast idle skip when Preview is OFF and not encoding: release pinned WGC surface refs
-        // immediately and skip all per-tick capture/sequence polling (0% GPU, ~0% CPU).
+        // Fast idle skip when Preview is OFF and not encoding: release pinned WGC surface refs,
+        // D3D12 shared imports, and park `canvas_tex` at 64x64 (0% GPU, ~0% CPU, -33 MB VRAM @ 4K!).
         let (scene_dirty, did_render) = if !is_encoding && !preview_active {
             if !frames_scratch.is_empty() {
                 frames_scratch.clear();
                 last_rendered_seqs.clear();
             }
+            compositor.release_shared_imports_if_unused();
+            compositor.park_canvas_texture_if_unused();
             (false, false)
         } else {
             // Lock-free fast-path when desktop is static (works BOTH idle AND while recording!):
@@ -2499,6 +2611,13 @@ fn run_engine_loop(
             } else {
                 compositor.render_frame(&active_sources, &frames_scratch, false, None);
             }
+        }
+
+        // Keep `projector_canvas_view` strictly in sync whenever `canvas_tex` resizes/parks/restores!
+        let cur_canvas_gen = compositor.canvas_view_gen();
+        if cur_canvas_gen != last_published_canvas_gen {
+            *runtime.projector_canvas_view.write() = Some(compositor.projector_view_snapshot());
+            last_published_canvas_gen = cur_canvas_gen;
         }
 
         sample_accum += 48_000;

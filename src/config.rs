@@ -1638,7 +1638,21 @@ impl AppConfig {
             let _ = std::fs::create_dir_all(parent);
         }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
+            // Skip redundant SSD write if config.json on disk is already byte-identical!
+            if let Ok(existing) = std::fs::read_to_string(&path) {
+                if existing == json {
+                    return;
+                }
+            }
+            let tmp_path = path.with_extension("json.tmp");
+            if std::fs::write(&tmp_path, &json).is_ok() {
+                if std::fs::rename(&tmp_path, &path).is_err() {
+                    let _ = std::fs::write(&path, &json);
+                    let _ = std::fs::remove_file(&tmp_path);
+                }
+            } else {
+                let _ = std::fs::write(&path, &json);
+            }
         }
     }
 

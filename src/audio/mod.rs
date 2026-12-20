@@ -203,6 +203,54 @@ impl AudioMixerEngine {
                 continue;
             };
 
+            let effectively_muted = cfg_src.muted || cfg_src.volume_db <= -59.5;
+
+            // Fast-path for muted sources: keep WASAPI ring drained without copying into `buf`,
+            // skipping the 1600-sample peak/RMS scan, sqrt(), and 4x log10() completely!
+            if effectively_muted {
+                if entry.session.ring_len.load(Ordering::Acquire) > 0 {
+                    let mut q = entry.session.ring.lock();
+                    let max_backlog = 7_200 * 2;
+                    if q.len() > max_backlog {
+                        let drop_n = q.len() - (floats_needed * 2).max(1920);
+                        q.drain(..drop_n);
+                    }
+                    let drain_n = q.len().min(floats_needed);
+                    if drain_n > 0 {
+                        q.drain(..drain_n);
+                    }
+                    entry.session.ring_len.store(q.len(), Ordering::Release);
+                }
+                if ui_visible {
+                    let is_alive = entry.session.is_alive();
+                    let decay = if produce_tracks { 0.4 } else { 0.8 };
+                    entry.peak_hold_l = (entry.peak_hold_l - decay).max(-60.0);
+                    entry.peak_hold_r = (entry.peak_hold_r - decay).max(-60.0);
+                    entry.was_silent = true;
+                    entry.last_reported_alive = is_alive;
+                    if entry.peak_hold_l > -59.0 || entry.peak_hold_r > -59.0 {
+                        any_audible = true;
+                    }
+                    let level = AudioMeterLevel {
+                        peak_l_db: -60.0,
+                        peak_r_db: -60.0,
+                        rms_l_db: -60.0,
+                        rms_r_db: -60.0,
+                        peak_hold_l_db: entry.peak_hold_l,
+                        peak_hold_r_db: entry.peak_hold_r,
+                        active: is_alive,
+                    };
+                    if let Some(ref mut m_map) = meters {
+                        if let Some(existing) = m_map.get_mut(&cfg_src.id) {
+                            *existing = level;
+                        } else {
+                            m_map.insert(cfg_src.id.clone(), level);
+                        }
+                    }
+                }
+                continue;
+            }
+
             let avail = if entry.session.ring_len.load(Ordering::Acquire) == 0 {
                 0
             } else {

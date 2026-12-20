@@ -53,6 +53,9 @@ pub enum GpuEncodeMsg {
         fence_val: u64,
         frame_idx: u64,
     },
+    /// Lazily allocates & registers shared D3D11<->D3D12 slot textures if a DirectWgc recording
+    /// transitions mid-session to a filtered/multi-layer/scaled D3D12 scene.
+    InitSharedSlots(Sender<Result<Vec<isize>>>),
     Shutdown,
 }
 
@@ -62,7 +65,8 @@ pub struct ZeroCopyEncExport {
     pub session_id: u64,
     pub width: u32,
     pub height: u32,
-    pub tex_handles: Vec<isize>,
+    /// Shared D3D11/D3D12 NT handles (lazily populated when `DirectWgc` defers slot textures!).
+    pub tex_handles: Arc<Mutex<Vec<isize>>>,
     pub to_d3d11_fence_handle: isize,
     pub submit_tx: Sender<GpuEncodeMsg>,
     /// LIFO free-slot stack: reuses the hottest most-recently-encoded slot first for 100% static/30fps
@@ -79,6 +83,7 @@ pub struct NvencD3D11Session {
 }
 
 impl NvencD3D11Session {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         cfg: &AppConfig,
         width: u32,
@@ -86,6 +91,7 @@ impl NvencD3D11Session {
         fps: u32,
         gop_frames: u32,
         replay_active: bool,
+        defer_slot_textures: bool,
         video_pipe: NamedPipeWriter,
     ) -> Result<(Self, Arc<ZeroCopyEncExport>)> {
         let cfg_clone = cfg.clone();
@@ -103,6 +109,7 @@ impl NvencD3D11Session {
                     fps,
                     gop_frames,
                     replay_active,
+                    defer_slot_textures,
                     video_pipe,
                     submit_tx_worker,
                     submit_rx,
@@ -236,7 +243,7 @@ impl Drop for NvencLibrary {
 }
 
 struct NvencSlot {
-    tex: ID3D11Texture2D,
+    tex: Option<ID3D11Texture2D>,
     shared_handle: isize,
     registered: abi::NV_ENC_REGISTERED_PTR,
     mapped: Option<abi::NV_ENC_INPUT_PTR>,
@@ -434,6 +441,7 @@ fn run_nvenc_worker(
     fps: u32,
     gop_frames: u32,
     replay_active: bool,
+    defer_slot_textures: bool,
     video_pipe: NamedPipeWriter,
     submit_tx: Sender<GpuEncodeMsg>,
     submit_rx: Receiver<GpuEncodeMsg>,
@@ -501,6 +509,7 @@ fn run_nvenc_worker(
         fps,
         gop_frames,
         replay_active,
+        defer_slot_textures,
     );
     let (mut slots, effective_lookahead, vbr_max_kbps) = match init_res {
         Ok(v) => v,
@@ -526,7 +535,17 @@ fn run_nvenc_worker(
     }
 
     let slot_count = slots.len();
-    let tex_handles: Vec<isize> = slots.iter().map(|s| s.shared_handle).collect();
+    let initial_handles: Vec<isize> = if slots.iter().all(|s| s.shared_handle != 0) {
+        slots.iter().map(|s| s.shared_handle).collect()
+    } else {
+        Vec::new()
+    };
+    let slots_mode = if initial_handles.is_empty() {
+        "deferred-wgc"
+    } else {
+        "shared"
+    };
+    let tex_handles = Arc::new(Mutex::new(initial_handles));
     // Push in reverse so slot 0 pops first on the LIFO stack
     let free_slot_stack: Arc<Mutex<Vec<usize>>> =
         Arc::new(Mutex::new((0..slot_count).rev().collect()));
@@ -536,7 +555,7 @@ fn run_nvenc_worker(
         session_id: NVENC_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed),
         width,
         height,
-        tex_handles,
+        tex_handles: tex_handles.clone(),
         to_d3d11_fence_handle: to_d3d11_handle,
         submit_tx,
         free_slot_stack: free_slot_stack.clone(),
@@ -545,11 +564,12 @@ fn run_nvenc_worker(
     });
 
     log::info!(
-        "Direct zero-copy D3D11 NVENC AV1 active ({}x{} @ {} FPS, {} shared slots, lookahead={}, cq={}, vbr_cap={} kbps, 0 transfer copies!)",
+        "Direct zero-copy D3D11 NVENC AV1 active ({}x{} @ {} FPS, {} slots [{}], lookahead={}, cq={}, vbr_cap={} kbps, 0 transfer copies!)",
         width,
         height,
         fps,
         slot_count,
+        slots_mode,
         effective_lookahead,
         cfg.encoder.cq_level,
         vbr_max_kbps
@@ -559,6 +579,10 @@ fn run_nvenc_worker(
     let mut pending: VecDeque<(usize, u64)> = VecDeque::with_capacity(slot_count);
     let mut submitted_count: u64 = 0;
     let mut last_out_ts: Option<u64> = None;
+    // Coalesce steady-state IVF frames into 4-frame (~66ms) pipe batches (cuts video pipe WriteFile
+    // syscalls & thread wakeups by 4x: 60/s -> 15/s, matching our 4-tick audio batch cadence!).
+    let mut ivf_batch: Option<Vec<u8>> = None;
+    let mut ivf_batch_frames: u32 = 0;
 
     // Direct D3D11 WGC import cache (for 100% zero-D3D12, zero-CopyResource 1:1 unfiltered bypass!)
     let d3d_device1: Option<ID3D11Device1> = d3d_device.cast().ok();
@@ -583,11 +607,14 @@ fn run_nvenc_worker(
     let lock_fn = lib.fns.nvEncLockBitstream.unwrap();
     let unlock_fn = lib.fns.nvEncUnlockBitstream.unwrap();
 
-    // Locks one completed bitstream, emits strictly chronological IVF frame, unmaps input, and returns slot (LIFO)!
+    // Locks one completed bitstream, appends strictly chronological IVF frame to the pipe batch
+    // (flushing Frame 0 immediately, then every 4 frames or >= 256 KB), unmaps input, and returns slot (LIFO)!
     let drain_one = |slot_idx: usize,
                      slots: &mut [NvencSlot],
                      lock_params: &mut NV_ENC_LOCK_BITSTREAM,
                      last_out_ts: &mut Option<u64>,
+                     ivf_batch: &mut Option<Vec<u8>>,
+                     ivf_batch_frames: &mut u32,
                      video_pipe: &NamedPipeWriter,
                      free_slot_stack: &Mutex<Vec<usize>>,
                      broken: &AtomicBool| {
@@ -616,11 +643,19 @@ fn run_nvenc_worker(
                 let mut hdr = [0u8; 12];
                 hdr[..4].copy_from_slice(&(size as u32).to_le_bytes());
                 hdr[4..12].copy_from_slice(&ts.to_le_bytes());
-                let mut buf = video_pipe.acquire_buffer(12 + size);
+                let buf = ivf_batch.get_or_insert_with(|| {
+                    video_pipe.acquire_buffer((12 + size).max(64 * 1024))
+                });
                 buf.extend_from_slice(&hdr);
                 buf.extend_from_slice(slice);
-                if !video_pipe.try_send(buf) && video_pipe.is_broken() {
-                    broken.store(true, Ordering::Relaxed);
+                *ivf_batch_frames += 1;
+                if ts == 0 || *ivf_batch_frames >= 4 || buf.len() >= 256 * 1024 {
+                    if let Some(ready) = ivf_batch.take() {
+                        *ivf_batch_frames = 0;
+                        if !video_pipe.try_send(ready) && video_pipe.is_broken() {
+                            broken.store(true, Ordering::Relaxed);
+                        }
+                    }
                 }
             }
             unsafe {
@@ -645,6 +680,19 @@ fn run_nvenc_worker(
         if matches!(msg, GpuEncodeMsg::Shutdown) {
             break;
         }
+        if let GpuEncodeMsg::InitSharedSlots(reply_tx) = msg {
+            let res = materialize_shared_slot_textures(
+                &lib.fns,
+                encoder,
+                &d3d_device,
+                width,
+                height,
+                &mut slots,
+                &tex_handles,
+            );
+            let _ = reply_tx.send(res);
+            continue;
+        }
 
         // Non-blocking 1-frame pipeline when lookahead==0: Frame N-1 has had a full 16.6ms
         // frame interval to finish encoding on the RTX GPU, so draining it right BEFORE
@@ -658,6 +706,8 @@ fn run_nvenc_worker(
                     &mut slots,
                     &mut lock_params,
                     &mut last_out_ts,
+                    &mut ivf_batch,
+                    &mut ivf_batch_frames,
                     &video_pipe,
                     &free_slot_stack,
                     &broken,
@@ -666,7 +716,7 @@ fn run_nvenc_worker(
         }
 
         let (nv_idx, frame_idx, input_reg_ptr) = match msg {
-            GpuEncodeMsg::Shutdown => break,
+            GpuEncodeMsg::Shutdown | GpuEncodeMsg::InitSharedSlots(_) => break,
             GpuEncodeMsg::Frame {
                 slot: nv_idx,
                 fence_val,
@@ -679,6 +729,10 @@ fn run_nvenc_worker(
                     break;
                 }
                 if nv_idx >= slots.len() {
+                    continue;
+                }
+                if slots[nv_idx].registered.is_null() {
+                    free_slot_stack.lock().push(nv_idx);
                     continue;
                 }
                 slots[nv_idx].cached_wgc = None;
@@ -782,7 +836,8 @@ fn run_nvenc_worker(
                                 },
                             );
                             wgc_tex_order.push_back(sid);
-                            while wgc_tex_order.len() > 5 {
+                            // Match WgcSession's exact 4-slot ring so resizes/swaps free stale VRAM immediately
+                            while wgc_tex_order.len() > 4 {
                                 if let Some(old_id) = wgc_tex_order.pop_front() {
                                     if let Some(old) = wgc_tex_cache.remove(&old_id) {
                                         if let Some(r) = old.registered {
@@ -823,13 +878,30 @@ fn run_nvenc_worker(
                     (nv_idx, frame_idx, wgc_reg)
                 } else {
                     // Fallback (lookahead > 0 or driver rejected direct shared registration): D3D11 CopyResource
+                    if slots[nv_idx].tex.is_none() || slots[nv_idx].registered.is_null() {
+                        if let Err(e) = materialize_shared_slot_textures(
+                            &lib.fns,
+                            encoder,
+                            &d3d_device,
+                            width,
+                            height,
+                            &mut slots,
+                            &tex_handles,
+                        ) {
+                            log::warn!("Failed to lazily materialize NVENC fallback slot: {e:#}");
+                            free_slot_stack.lock().push(nv_idx);
+                            continue;
+                        }
+                    }
                     if slots[nv_idx].cached_wgc != Some((sid, fence_val)) {
-                        if let (Some(wgc_fence), Some(entry)) =
-                            (wgc_fence_cache.get(&fid), wgc_tex_cache.get(&sid))
-                        {
+                        if let (Some(wgc_fence), Some(entry), Some(ref slot_tex)) = (
+                            wgc_fence_cache.get(&fid),
+                            wgc_tex_cache.get(&sid),
+                            &slots[nv_idx].tex,
+                        ) {
                             unsafe {
                                 let _ = d3d_context4.Wait(wgc_fence, fence_val);
-                                d3d_context.CopyResource(&slots[nv_idx].tex, &entry.tex);
+                                d3d_context.CopyResource(slot_tex, &entry.tex);
                                 d3d_context.Flush();
                             }
                             slots[nv_idx].cached_wgc = Some((sid, fence_val));
@@ -896,6 +968,8 @@ fn run_nvenc_worker(
                                     &mut slots,
                                     &mut lock_params,
                                     &mut last_out_ts,
+                                    &mut ivf_batch,
+                                    &mut ivf_batch_frames,
                                     &video_pipe,
                                     &free_slot_stack,
                                     &broken,
@@ -932,12 +1006,23 @@ fn run_nvenc_worker(
                 &mut slots,
                 &mut lock_params,
                 &mut last_out_ts,
+                &mut ivf_batch,
+                &mut ivf_batch_frames,
                 &video_pipe,
                 &free_slot_stack,
                 &broken,
             );
         }
     }
+
+    // Flush any remaining partial IVF frame batch before closing the pipe
+    if let Some(ready) = ivf_batch.take() {
+        ivf_batch_frames = 0;
+        if !ready.is_empty() && !video_pipe.try_send(ready) && video_pipe.is_broken() {
+            broken.store(true, Ordering::Relaxed);
+        }
+    }
+    let _ = ivf_batch_frames;
 
     // Strict teardown order: unregister WGC direct registrations -> unmap/unregister slots -> destroy bitstreams -> destroy encoder -> close pipe -> drop WGC imports -> drop D3D11 -> FreeLibrary
     for (_, entry) in wgc_tex_cache.iter_mut() {
@@ -965,6 +1050,48 @@ fn run_nvenc_worker(
     close_handle_if_nonzero(to_d3d11_handle);
 }
 
+fn materialize_shared_slot_textures(
+    fns: &NV_ENCODE_API_FUNCTION_LIST,
+    encoder: *mut c_void,
+    d3d_device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    slots: &mut [NvencSlot],
+    tex_handles_out: &Mutex<Vec<isize>>,
+) -> Result<Vec<isize>> {
+    let reg_fn = fns
+        .nvEncRegisterResource
+        .ok_or_else(|| anyhow!("nvEncRegisterResource missing"))?;
+    let mut handles = Vec::with_capacity(slots.len());
+    for slot in slots.iter_mut() {
+        if slot.tex.is_none() || slot.registered.is_null() {
+            let (tex, shared_handle) = create_shared_nvenc_slot_texture(d3d_device, width, height)?;
+            let mut reg = NV_ENC_REGISTER_RESOURCE::ZERO;
+            reg.version = abi::NV_ENC_REGISTER_RESOURCE_VER;
+            reg.resourceType = abi::NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
+            reg.width = width;
+            reg.height = height;
+            reg.pitch = 0;
+            reg.resourceToRegister = tex.as_raw();
+            reg.bufferFormat = abi::NV_ENC_BUFFER_FORMAT_ARGB;
+            reg.bufferUsage = abi::NV_ENC_INPUT_IMAGE;
+
+            if let Err(e) = nv_check(fns, encoder, "nvEncRegisterResource", unsafe {
+                reg_fn(encoder, &mut reg)
+            }) {
+                close_handle_if_nonzero(shared_handle);
+                return Err(e);
+            }
+            slot.tex = Some(tex);
+            slot.shared_handle = shared_handle;
+            slot.registered = reg.registeredResource;
+        }
+        handles.push(slot.shared_handle);
+    }
+    *tex_handles_out.lock() = handles.clone();
+    Ok(handles)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn init_av1_encoder(
     fns: &NV_ENCODE_API_FUNCTION_LIST,
@@ -976,6 +1103,7 @@ fn init_av1_encoder(
     fps: u32,
     gop_frames: u32,
     replay_active: bool,
+    defer_slot_textures: bool,
 ) -> Result<(Vec<NvencSlot>, usize, u32)> {
     let get_preset = fns
         .nvEncGetEncodePresetConfigEx
@@ -1168,46 +1296,57 @@ fn init_av1_encoder(
     })?;
 
     let b_frames = (enc_cfg.frameIntervalP - 1).max(0) as usize;
-    // 6-slot minimum absorbs 1-frame NVENC pipeline + DirectWgc one-time 4-surface registration + 99%-GPU game spikes (dropped=0!)
-    let slot_count = (b_frames + effective_lookahead + 6).clamp(6, 38);
+    // 4-slot minimum absorbs 1-frame NVENC pipeline + compositor + 99%-GPU spikes (dropped=0)
+    // while saving ~74 MB VRAM at 4K (~19 MB at 1080p) vs 6 slots!
+    let slot_count = (b_frames + effective_lookahead + 4).clamp(4, 38);
     let mut slots = Vec::with_capacity(slot_count);
+    let defer_now = defer_slot_textures && effective_lookahead == 0;
 
     for _ in 0..slot_count {
-        let (tex, shared_handle) = match create_shared_nvenc_slot_texture(d3d_device, width, height)
-        {
-            Ok(v) => v,
-            Err(e) => {
+        let (tex, shared_handle, registered) = if defer_now {
+            // Defer D3D11<->D3D12 texture allocation on 1:1 unfiltered DirectWgc scenes
+            // (saves 132 MB VRAM @ 4K / 33 MB @ 1080p; materialized lazily if a filter is enabled!).
+            (None, 0, std::ptr::null_mut())
+        } else {
+            let (tex, shared_handle) =
+                match create_shared_nvenc_slot_texture(d3d_device, width, height) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        cleanup_nvenc_slots(fns, encoder, &mut slots);
+                        return Err(e);
+                    }
+                };
+
+            let mut reg = NV_ENC_REGISTER_RESOURCE::ZERO;
+            reg.version = abi::NV_ENC_REGISTER_RESOURCE_VER;
+            reg.resourceType = abi::NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
+            reg.width = width;
+            reg.height = height;
+            reg.pitch = 0;
+            reg.resourceToRegister = tex.as_raw();
+            reg.bufferFormat = abi::NV_ENC_BUFFER_FORMAT_ARGB;
+            reg.bufferUsage = abi::NV_ENC_INPUT_IMAGE;
+
+            if let Err(e) = nv_check(fns, encoder, "nvEncRegisterResource", unsafe {
+                reg_fn(encoder, &mut reg)
+            }) {
+                close_handle_if_nonzero(shared_handle);
                 cleanup_nvenc_slots(fns, encoder, &mut slots);
                 return Err(e);
             }
+            (Some(tex), shared_handle, reg.registeredResource)
         };
-
-        let mut reg = NV_ENC_REGISTER_RESOURCE::ZERO;
-        reg.version = abi::NV_ENC_REGISTER_RESOURCE_VER;
-        reg.resourceType = abi::NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
-        reg.width = width;
-        reg.height = height;
-        reg.pitch = 0;
-        reg.resourceToRegister = tex.as_raw();
-        reg.bufferFormat = abi::NV_ENC_BUFFER_FORMAT_ARGB;
-        reg.bufferUsage = abi::NV_ENC_INPUT_IMAGE;
-
-        if let Err(e) = nv_check(fns, encoder, "nvEncRegisterResource", unsafe {
-            reg_fn(encoder, &mut reg)
-        }) {
-            close_handle_if_nonzero(shared_handle);
-            cleanup_nvenc_slots(fns, encoder, &mut slots);
-            return Err(e);
-        }
 
         let mut bs = NV_ENC_CREATE_BITSTREAM_BUFFER::ZERO;
         bs.version = abi::NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
         if let Err(e) = nv_check(fns, encoder, "nvEncCreateBitstreamBuffer", unsafe {
             create_bs_fn(encoder, &mut bs)
         }) {
-            if let Some(unreg) = fns.nvEncUnregisterResource {
-                unsafe {
-                    let _ = unreg(encoder, reg.registeredResource);
+            if !registered.is_null() {
+                if let Some(unreg) = fns.nvEncUnregisterResource {
+                    unsafe {
+                        let _ = unreg(encoder, registered);
+                    }
                 }
             }
             close_handle_if_nonzero(shared_handle);
@@ -1218,7 +1357,7 @@ fn init_av1_encoder(
         slots.push(NvencSlot {
             tex,
             shared_handle,
-            registered: reg.registeredResource,
+            registered,
             mapped: None,
             bitstream: bs.bitstreamBuffer,
             cached_wgc: None,
