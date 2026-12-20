@@ -10,8 +10,8 @@ Measured idle on the same Windows PC (**Ryzen 7 5700X3D · 16 threads · NVIDIA 
 
 | Metric | StudioLite v1.0.0 | OBS Studio | Difference |
 | --- | ---: | ---: | --- |
+| **Installer size** | `5.8 MB` | `185.0 MB` | **~32× smaller** (`96.9%` less) |
 | **Disk usage (installed)** | `12.3 MB` | `548.8 MB` | **~44.6× smaller** (`97.8%` less) |
-| **Installer size** | `5.8 MB` | — | Single lightweight `.exe` setup |
 | **RAM (Working Set, idle)** | `124.9 MB` | `186.6 MB` | **33% less** |
 | **RAM (Private Memory, idle)** | `202.0 MB` | `553.7 MB` | **64% less** (`2.7×` smaller) |
 | **CPU usage (idle)** | `0.02%` | `1.15%` | **~57× lower** |
@@ -19,13 +19,32 @@ Measured idle on the same Windows PC (**Ryzen 7 5700X3D · 16 threads · NVIDIA 
 
 *Note: Idle measurements were sampled after a 6s startup settle over a 4s window with no active recording or sources configured. Active recording usage will vary depending on resolution, FPS, and encoder.*
 
+## Built-In Themes
+
+Switch between 7 themes live right from the **Theme** menu:
+
+| Obsidian Dark (Default) | Pitch Black (OLED) |
+| :---: | :---: |
+| ![Obsidian Dark](assets/themes/obsidian.png) | ![Pitch Black OLED](assets/themes/pitch-black.png) |
+
+| Sakura Blossom | Nord Frost |
+| :---: | :---: |
+| ![Sakura Blossom](assets/themes/sakura.png) | ![Nord Frost](assets/themes/nord.png) |
+
+| Tokyo Night | Crimson Stealth |
+| :---: | :---: |
+| ![Tokyo Night](assets/themes/tokyo-night.png) | ![Crimson Stealth](assets/themes/crimson.png) |
+
+| Emerald Matcha | |
+| :---: | :---: |
+| ![Emerald Matcha](assets/themes/emerald.png) | |
+
 ## Features
 
 - **Zero-copy 60 FPS capture** — WGC → D3D11 NVENC AV1 path with low CPU overhead, adaptive temporal sampling for VRR/G-Sync displays, and official RTSS hook opt-out (`RTSSHooksCompatibility = 0`).
 - **Multi-vendor encoder support** — NVIDIA NVENC (AV1, HEVC, H.264), AMD AMF (AV1, HEVC, H.264), Intel QuickSync (AV1, HEVC, H.264), and CPU (SVT-AV1, x264) with CQP / VBR-CQ / CBR tuning.
 - **Zero-disk in-memory Replay Buffer** — stays within a strict RAM budget during long sessions and saves instant `+faststart` MP4/MKV clips.
 - **Live GPU filters & Preview Projector** — single-pass FidelityFX CAS Sharpen + color correction shader, plus a zero-copy DX12 preview window (`F11` Fullscreen, `T` On Top, `H` Hide from Capture).
-- **7 built-in themes** — *Obsidian Dark*, *Pitch Black (OLED)*, *Sakura Blossom*, *Nord Frost*, *Tokyo Night*, *Crimson Stealth*, and *Emerald Matcha*.
 - **Multi-track WASAPI audio** — mic, desktop loopback, and per-app process loopback across 4 independent audio tracks.
 
 ## Installing
