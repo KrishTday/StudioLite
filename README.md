@@ -49,7 +49,7 @@ Switch between 7 themes live right from the **Theme** menu:
 
 ## Installing
 
-1. Download **`StudioLite-Setup-1.0.0.exe`** (installer) or **`StudioLite.exe`** (portable) from [Releases](https://github.com/KrishTday/StudioLite/releases/tag/v1.0.0).
+1. Download **`StudioLite-Setup-1.0.0.exe`** (installer) or **`StudioLite-Portable-1.0.0.exe`** (portable) from [Releases](https://github.com/KrishTday/StudioLite/releases/tag/v1.0.0).
 2. Run the installer — no admin prompt required by default, installs to `%LOCALAPPDATA%\Programs\StudioLite` with Start Menu shortcut (and optional Desktop shortcut).
 3. Make sure **`ffmpeg`** is installed and on your `PATH` if you use software/non-NVENC encoders.
 
