@@ -1,3 +1,4 @@
 ﻿/target/
 /installer/dist/
+/installer/vendor/
 *.log

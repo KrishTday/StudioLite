@@ -10,8 +10,8 @@ Measured idle on the same Windows PC (**Ryzen 7 5700X3D · 16 threads · NVIDIA 
 
 | Metric | StudioLite v1.0.0 | OBS Studio | Difference |
 | --- | ---: | ---: | --- |
-| **Installer size** | `5.8 MB` | `185.0 MB` | **~32× smaller** (`96.9%` less) |
-| **Disk usage (installed)** | `12.3 MB` | `548.8 MB` | **~44.6× smaller** (`97.8%` less) |
+| **Installer size (incl. FFmpeg)** | `59.5 MB` | `185.0 MB` | **~3.1× smaller** (`67.8%` less) |
+| **Disk usage (installed)** | `220.0 MB` (`12.3 MB` app) | `548.8 MB` | **~2.5× smaller** (`59.9%` less) |
 | **RAM (Working Set, idle)** | `124.9 MB` | `186.6 MB` | **33% less** |
 | **RAM (Private Memory, idle)** | `202.0 MB` | `553.7 MB` | **64% less** (`2.7×` smaller) |
 | **CPU usage (idle)** | `0.02%` | `1.15%` | **~57× lower** |
@@ -60,9 +60,9 @@ Pick a 1-click encoder preset right in **Settings → Output** — no digging th
 
 ## Installing
 
-1. Download **`StudioLite-Setup-1.0.0.exe`** (installer) or **`StudioLite-Portable-1.0.0.exe`** (portable) from [Releases](https://github.com/KrishTday/StudioLite/releases/tag/v1.0.0).
-2. Run the installer — no admin prompt required by default, installs to `%LOCALAPPDATA%\Programs\StudioLite` with Start Menu shortcut (and optional Desktop shortcut).
-3. Make sure **`ffmpeg`** is installed and on your `PATH` if you use software/non-NVENC encoders.
+1. Download **`StudioLite-Setup-1.0.0.exe`** (all-in-one installer with FFmpeg bundled) or **`StudioLite-Portable-1.0.0.exe`** (standalone portable `.exe`) from [Releases](https://github.com/KrishTday/StudioLite/releases/tag/v1.0.0).
+2. Run the installer — no admin prompt required by default, installs to `%LOCALAPPDATA%\Programs\StudioLite` with a bundled `ffmpeg.exe` and Start Menu shortcut (plus optional Desktop shortcut).
+3. If you use **`StudioLite-Portable-1.0.0.exe`**, either place `ffmpeg.exe` in the same folder or have `ffmpeg` on your `PATH`.
 
 ## Building from source
 

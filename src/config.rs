@@ -1443,7 +1443,7 @@ impl Default for AppConfig {
 
         let output_dir = dirs::video_dir()
             .unwrap_or_else(|| PathBuf::from("."))
-            .join("Kestrel")
+            .join("StudioLite")
             .to_string_lossy()
             .to_string();
 

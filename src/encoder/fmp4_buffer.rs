@@ -605,7 +605,7 @@ fn remux_file(
         track_titles,
         reserved_moov_size,
     );
-    let out = Command::new("ffmpeg")
+    let out = Command::new(crate::encoder::ffmpeg_executable())
         .args(&args)
         .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
         .output()
@@ -625,7 +625,7 @@ fn remux_file(
             track_titles,
             None,
         );
-        let fb = Command::new("ffmpeg")
+        let fb = Command::new(crate::encoder::ffmpeg_executable())
             .args(&fallback_args)
             .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
             .output()
@@ -659,7 +659,7 @@ fn remux_from_memory(
     let total_moof_bytes: u64 = fragments.iter().map(|f| f.moof.len() as u64).sum();
     let reserved_moov = estimate_reserved_moov_size(init_segment.len() as u64, total_moof_bytes);
     let args = build_remux_args("pipe:0", output, container, track_titles, reserved_moov);
-    let mut child = Command::new("ffmpeg")
+    let mut child = Command::new(crate::encoder::ffmpeg_executable())
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

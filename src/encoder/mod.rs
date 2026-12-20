@@ -23,6 +23,20 @@ use std::time::Instant;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 static PIPE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Resolves the FFmpeg executable: prefers a bundled `ffmpeg.exe` sitting next to `StudioLite.exe`
+/// (zero external PATH setup needed for installer users), falling back to `ffmpeg` on system PATH.
+pub fn ffmpeg_executable() -> std::path::PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join("ffmpeg.exe");
+            if bundled.is_file() {
+                return bundled;
+            }
+        }
+    }
+    std::path::PathBuf::from("ffmpeg")
+}
+
 struct RunningPipeline {
     child: Child,
     nvenc_session: Option<NvencD3D11Session>,
@@ -580,14 +594,14 @@ impl EncoderController {
             args.join(" ")
         );
 
-        let mut child = Command::new("ffmpeg")
+        let mut child = Command::new(ffmpeg_executable())
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .context("Failed to spawn 'ffmpeg'. Ensure FFmpeg is on PATH.")?;
+            .context("Failed to spawn 'ffmpeg'. Reinstall StudioLite or ensure FFmpeg is on PATH.")?;
 
         let stdout = child
             .stdout
