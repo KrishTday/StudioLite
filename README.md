@@ -19,17 +19,6 @@ Measured idle on the same Windows PC (**Ryzen 7 5700X3D · 16 threads · NVIDIA 
 
 *Note: Idle measurements were sampled after a 6s startup settle over a 4s window with no active recording or sources configured. Active recording usage will vary depending on resolution, FPS, and encoder.*
 
-## Quick Presets
-
-Pick a 1-click encoder preset right in **Settings → Output** — no digging through confusing bitrate and multipass flags unless you want to:
-
-- **Performance** — Max FPS & smallest file size
-- **Balanced** — Light GPU usage & compact output
-- **Optimized (Best)** — Zero-copy sweet spot for quality and speed
-- **Quality** — Max fidelity & archival recording
-
-![StudioLite Quick Presets](assets/presets.png)
-
 ## Built-In Themes
 
 Switch between 7 themes live right from the **Theme** menu:
@@ -49,6 +38,17 @@ Switch between 7 themes live right from the **Theme** menu:
 | Emerald Matcha | |
 | :---: | :---: |
 | ![Emerald Matcha](assets/themes/emerald.png) | |
+
+## Quick Presets
+
+Pick a 1-click encoder preset right in **Settings → Output** — no digging through confusing bitrate and multipass flags unless you want to:
+
+- **Performance** — Max FPS & smallest file size
+- **Balanced** — Light GPU usage & compact output
+- **Optimized (Best)** — Zero-copy sweet spot for quality and speed
+- **Quality** — Max fidelity & archival recording
+
+![StudioLite Quick Presets](assets/presets.png)
 
 ## Features
 
