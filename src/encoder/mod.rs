@@ -8,7 +8,7 @@ use crate::config::{
 };
 use crate::state::SharedRuntime;
 use anyhow::{anyhow, Context, Result};
-use fmp4_buffer::{run_fmp4_reader, save_replay_snapshot_async, Fmp4StreamHub};
+use fmp4_buffer::{run_fmp4_reader, Fmp4StreamHub};
 use nvenc_d3d11::{NvencD3D11Session, ZeroCopyEncExport};
 use parking_lot::{Mutex, RwLock};
 use pipes::NamedPipeWriter;
@@ -317,7 +317,10 @@ impl EncoderController {
                 return;
             }
             pipe.replay_active = false;
-            pipe.hub.lock().update_replay_limits(false, 0, 0);
+            let flushed_save = pipe.hub.lock().update_replay_limits(false, 0, 0);
+            if let Some(snap) = flushed_save {
+                snap.spawn_save(self.runtime.clone());
+            }
 
             let mut stats = self.runtime.stats.write();
             stats.is_replay_running = false;
@@ -367,21 +370,15 @@ impl EncoderController {
         }
 
         let sound_cue = self.config.read().replay.sound_cue_on_save;
-        let snapshot = pipe.hub.lock().snapshot_replay();
-        match snapshot {
-            Ok((init, frags, secs)) => {
-                self.runtime
-                    .set_status(format!("Saving {:.0}s replay...", secs), false);
-                save_replay_snapshot_async(
-                    init,
-                    frags,
-                    secs,
-                    pipe.output_dir.clone(),
-                    pipe.container,
-                    pipe.track_titles.clone(),
-                    sound_cue,
-                    self.runtime.clone(),
-                );
+        let res = pipe.hub.lock().request_replay_save(
+            pipe.output_dir.clone(),
+            pipe.container,
+            pipe.track_titles.clone(),
+            sound_cue,
+        );
+        match res {
+            Ok(()) => {
+                self.runtime.set_status("Saving replay...", false);
             }
             Err(e) => {
                 self.runtime.set_status(format!("{e}"), true);
@@ -623,7 +620,7 @@ impl EncoderController {
         let reader_thread = thread::Builder::new()
             .name("kestrel-fmp4-reader".to_string())
             .spawn(move || {
-                run_fmp4_reader(stdout, hub_reader, gop_secs as f32, rt_reader);
+                run_fmp4_reader(stdout, hub_reader, 0.2, rt_reader);
             })?;
 
         let rt_err = self.runtime.clone();
@@ -761,8 +758,12 @@ fn build_ffmpeg_copy_mux_args(
     args.extend([
         "-f".to_string(),
         "mp4".to_string(),
-        // `+skip_trailer` prevents FFmpeg from accumulating an unbounded per-GOP `mfra/tfra` seek
-        // table in RAM during multi-hour Replay Buffer sessions (constant O(1) FFmpeg RAM!).
+        // Emit sub-GOP fragments every 200ms (while keeping full GOP keyframes) so Save Replay
+        // never cuts off the last ~2s of a clip and mid-session recording stops finish promptly.
+        "-frag_duration".to_string(),
+        "200000".to_string(),
+        // `+skip_trailer` prevents FFmpeg from accumulating an unbounded per-fragment `mfra/tfra`
+        // seek table in RAM during multi-hour Replay Buffer sessions (constant O(1) FFmpeg RAM!).
         "-movflags".to_string(),
         "frag_keyframe+delay_moov+default_base_moof+skip_trailer".to_string(),
         "pipe:1".to_string(),
@@ -921,23 +922,25 @@ fn build_ffmpeg_args(
                 }
             }
 
-            if enc.multipass != MultipassMode::Disabled {
-                args.extend([
-                    "-multipass".to_string(),
-                    enc.multipass.ffmpeg_arg().to_string(),
-                ]);
-            }
-            if enc.spatial_aq {
-                args.extend(["-spatial-aq".to_string(), "1".to_string()]);
-            }
-            if enc.rc_lookahead > 0
-                && enc.nvenc_tune != NvencTune::Ll
-                && enc.nvenc_tune != NvencTune::Ull
-            {
-                args.extend([
-                    "-rc-lookahead".to_string(),
-                    enc.rc_lookahead.min(32).to_string(),
-                ]);
+            if enc.rate_control != RateControlMode::ConstQp {
+                if enc.multipass != MultipassMode::Disabled {
+                    args.extend([
+                        "-multipass".to_string(),
+                        enc.multipass.ffmpeg_arg().to_string(),
+                    ]);
+                }
+                if enc.spatial_aq {
+                    args.extend(["-spatial-aq".to_string(), "1".to_string()]);
+                }
+                if enc.rc_lookahead > 0
+                    && enc.nvenc_tune != NvencTune::Ll
+                    && enc.nvenc_tune != NvencTune::Ull
+                {
+                    args.extend([
+                        "-rc-lookahead".to_string(),
+                        enc.rc_lookahead.min(32).to_string(),
+                    ]);
+                }
             }
             args.extend(["-bf".to_string(), enc.b_frames.min(4).to_string()]);
 
@@ -1141,8 +1144,12 @@ fn build_ffmpeg_args(
     args.extend([
         "-f".to_string(),
         "mp4".to_string(),
-        // `+skip_trailer` prevents FFmpeg from accumulating an unbounded per-GOP `mfra/tfra` seek
-        // table in RAM during multi-hour Replay Buffer sessions (constant O(1) FFmpeg RAM!).
+        // Emit sub-GOP fragments every 200ms (while keeping full GOP keyframes) so Save Replay
+        // never cuts off the last ~2s of a clip and mid-session recording stops finish promptly.
+        "-frag_duration".to_string(),
+        "200000".to_string(),
+        // `+skip_trailer` prevents FFmpeg from accumulating an unbounded per-fragment `mfra/tfra`
+        // seek table in RAM during multi-hour Replay Buffer sessions (constant O(1) FFmpeg RAM!).
         "-movflags".to_string(),
         "frag_keyframe+delay_moov+default_base_moof+skip_trailer".to_string(),
         "pipe:1".to_string(),

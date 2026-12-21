@@ -2295,6 +2295,11 @@ fn run_engine_loop(
     let mut rendered_in_window: bool = false;
     let mut last_render_ms: f32 = 0.0;
     let mut fps_window_start = Instant::now();
+    // OBS-style 2.0s rolling window (4 x 500ms buckets) eliminates ±0.5..1.5 FPS boundary wobble
+    let mut fps_buckets: [(u32, f64); 4] = [(0, 0.0); 4];
+    let mut fps_bucket_idx: usize = 0;
+    let mut fps_buckets_filled: usize = 0;
+    let mut fps_last_target: u32 = 0;
     let mut sample_accum: u64 = 0;
     let mut last_sync = Instant::now() - Duration::from_secs(10);
     let mut next_tick = Instant::now();
@@ -2423,6 +2428,10 @@ fn run_engine_loop(
                     || runtime.is_shutdown()
             });
             next_tick = Instant::now();
+            fps_counter = 0;
+            fps_window_start = next_tick;
+            fps_bucket_idx = 0;
+            fps_buckets_filled = 0;
             continue;
         }
 
@@ -2695,18 +2704,41 @@ fn run_engine_loop(
         }
         fps_counter += 1;
 
+        if fps_last_target != loop_fps {
+            fps_last_target = loop_fps;
+            fps_counter = 0;
+            fps_window_start = Instant::now();
+            fps_bucket_idx = 0;
+            fps_buckets_filled = 0;
+        }
         let win_elapsed = fps_window_start.elapsed();
         if win_elapsed >= Duration::from_millis(500) {
-            let raw_fps = (fps_counter as f32) / win_elapsed.as_secs_f32();
-            // When idle with no GPU rendering, snap tiny OS timer wobble (±0.6 FPS) to exact target
-            // so telemetry_seq stays constant and the UI performs ZERO unnecessary idle redraws/presents!
-            let measured_fps = if !is_encoding
-                && !rendered_in_window
-                && (raw_fps - (loop_fps as f32)).abs() <= 0.6
-            {
-                loop_fps as f32
+            fps_buckets[fps_bucket_idx] = (fps_counter, win_elapsed.as_secs_f64());
+            fps_bucket_idx = (fps_bucket_idx + 1) % fps_buckets.len();
+            if fps_buckets_filled < fps_buckets.len() {
+                fps_buckets_filled += 1;
+            }
+            let (total_frames, total_secs) = fps_buckets[..fps_buckets_filled]
+                .iter()
+                .fold((0u32, 0.0f64), |acc, &(f, s)| (acc.0 + f, acc.1 + s));
+            let rolling_fps = if total_secs > 0.0 {
+                (total_frames as f64 / total_secs) as f32
             } else {
-                raw_fps
+                loop_fps as f32
+            };
+            // Snap tiny OS timer / frame-boundary wobble to exact target FPS so the OBS-style
+            // readout stays steady at 60.00 / 60.00 FPS (and avoids unnecessary UI redraws!),
+            // while real drops beyond threshold still show accurately.
+            let target_f = loop_fps as f32;
+            let snap_tol = if !is_encoding && !rendered_in_window {
+                0.6
+            } else {
+                0.35
+            };
+            let measured_fps = if (rolling_fps - target_f).abs() <= snap_tol {
+                target_f
+            } else {
+                rolling_fps
             };
             let reported_ms = if rendered_in_window { last_render_ms } else { 0.0 };
             let new_fps_key = (

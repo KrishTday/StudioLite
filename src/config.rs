@@ -440,21 +440,20 @@ impl EncoderProfilePreset {
         }
     }
 
-    /// Codec-calibrated CQ/CRF target: AV1 uses a 0–63 scale (where CQ 30 matches H.264/HEVC CQ 21),
-    /// preventing runaway 80+ Mbps bitrates and premature Replay Buffer RAM eviction on AV1.
+    /// Codec-calibrated CQP/CRF target (AV1 0–63 scale, H.264/HEVC 0–51 scale).
     pub fn cq_for(&self, encoder: VideoEncoderKind) -> u32 {
         if encoder.is_av1() {
             match self {
-                Self::Performance => 38,
-                Self::Balanced => 34,
-                Self::Optimized => 30,
-                Self::Quality => 26,
+                Self::Performance => 32,
+                Self::Balanced => 28,
+                Self::Optimized => 24,
+                Self::Quality => 18,
             }
         } else {
             match self {
-                Self::Performance => 28,
-                Self::Balanced => 24,
-                Self::Optimized => 21,
+                Self::Performance => 26,
+                Self::Balanced => 23,
+                Self::Optimized => 20,
                 Self::Quality => 18,
             }
         }
@@ -464,31 +463,31 @@ impl EncoderProfilePreset {
         if encoder.is_av1() {
             match self {
                 Self::Performance => {
-                    "CPU: Ultra-Low  •  GPU: Minimal  •  RAM: Lowest  •  File Size: Smallest  •  Quality: Good (AV1 CQ 38)"
+                    "CPU: Ultra-Low  •  GPU: Minimal  •  RAM: Lowest  •  File Size: Smallest  •  Quality: Good (AV1 CQP 32)"
                 }
                 Self::Balanced => {
-                    "CPU: Ultra-Low  •  GPU: Very Low  •  RAM: Low  •  File Size: Small  •  Quality: High (AV1 CQ 34)"
+                    "CPU: Ultra-Low  •  GPU: Very Low  •  RAM: Low  •  File Size: Small  •  Quality: High (AV1 CQP 28)"
                 }
                 Self::Optimized => {
-                    "CPU: Ultra-Low  •  GPU: Low  •  RAM: Low (Zero-Copy)  •  File Size: Balanced  •  Quality: Crisp (AV1 CQ 30)"
+                    "CPU: Ultra-Low  •  GPU: Low  •  RAM: Low (Zero-Copy)  •  File Size: Balanced  •  Quality: Crisp (AV1 CQP 24)"
                 }
                 Self::Quality => {
-                    "CPU: Low  •  GPU: Moderate (Look-Ahead)  •  RAM: Medium  •  File Size: Large  •  Quality: Archival (AV1 CQ 26)"
+                    "CPU: Low  •  GPU: Moderate  •  RAM: Low  •  File Size: Large  •  Quality: Archival (AV1 CQP 18)"
                 }
             }
         } else {
             match self {
                 Self::Performance => {
-                    "CPU: Ultra-Low  •  GPU: Minimal  •  RAM: Lowest  •  File Size: Smallest  •  Quality: Good (CQ 28)"
+                    "CPU: Ultra-Low  •  GPU: Minimal  •  RAM: Lowest  •  File Size: Smallest  •  Quality: Good (CQP 26)"
                 }
                 Self::Balanced => {
-                    "CPU: Ultra-Low  •  GPU: Very Low  •  RAM: Low  •  File Size: Small  •  Quality: High (CQ 24)"
+                    "CPU: Ultra-Low  •  GPU: Very Low  •  RAM: Low  •  File Size: Small  •  Quality: High (CQP 23)"
                 }
                 Self::Optimized => {
-                    "CPU: Ultra-Low  •  GPU: Low  •  RAM: Low  •  File Size: Balanced  •  Quality: Crisp (CQ 21)"
+                    "CPU: Ultra-Low  •  GPU: Low  •  RAM: Low  •  File Size: Balanced  •  Quality: Crisp (CQP 20)"
                 }
                 Self::Quality => {
-                    "CPU: Low  •  GPU: Moderate (Look-Ahead)  •  RAM: Medium  •  File Size: Large  •  Quality: Archival (CQ 18)"
+                    "CPU: Low  •  GPU: Moderate  •  RAM: Low  •  File Size: Large  •  Quality: Archival (CQP 18)"
                 }
             }
         }
@@ -500,8 +499,13 @@ impl EncoderProfilePreset {
         let enc = &mut config.encoder;
         let kind = enc.encoder;
         let can_10bit = kind.supports_10bit();
-        enc.rate_control = RateControlMode::VbrCq;
+        // Constant QP (CQP) produces smaller files at near-identical quality vs VBR+CQ
+        // while keeping multipass, spatial AQ, and lookahead off for minimal GPU/VRAM overhead.
+        enc.rate_control = RateControlMode::ConstQp;
         enc.cq_level = self.cq_for(kind);
+        enc.multipass = MultipassMode::Disabled;
+        enc.spatial_aq = false;
+        enc.rc_lookahead = 0;
         enc.b_frames = 0; // Strict IPPP order = zero B-frame reordering jitter & lower VRAM
         config.replay.gop_secs = 2;
 
@@ -509,10 +513,7 @@ impl EncoderProfilePreset {
             Self::Performance => {
                 enc.nvenc_preset = NvencPreset::P2;
                 enc.nvenc_tune = NvencTune::Ll;
-                enc.multipass = MultipassMode::Disabled;
                 enc.ten_bit = false;
-                enc.spatial_aq = false;
-                enc.rc_lookahead = 0;
                 enc.amf_quality = AmfQuality::Speed;
                 enc.cpu_preset = CpuPreset::Ultrafast;
                 enc.audio_bitrate_kbps = 160;
@@ -520,10 +521,7 @@ impl EncoderProfilePreset {
             Self::Balanced => {
                 enc.nvenc_preset = NvencPreset::P4;
                 enc.nvenc_tune = NvencTune::Hq;
-                enc.multipass = MultipassMode::QuarterRes;
                 enc.ten_bit = false;
-                enc.spatial_aq = true;
-                enc.rc_lookahead = 0;
                 enc.amf_quality = AmfQuality::Balanced;
                 enc.cpu_preset = CpuPreset::Veryfast;
                 enc.audio_bitrate_kbps = 192;
@@ -531,11 +529,7 @@ impl EncoderProfilePreset {
             Self::Optimized => {
                 enc.nvenc_preset = NvencPreset::P4;
                 enc.nvenc_tune = NvencTune::Hq;
-                enc.multipass = MultipassMode::QuarterRes;
                 enc.ten_bit = can_10bit;
-                enc.spatial_aq = true;
-                // Keep lookahead = 0 so Direct zero-copy WGC -> NVENC stays active with minimum VRAM!
-                enc.rc_lookahead = 0;
                 enc.amf_quality = AmfQuality::Balanced;
                 enc.cpu_preset = CpuPreset::Faster;
                 enc.audio_bitrate_kbps = 192;
@@ -543,10 +537,7 @@ impl EncoderProfilePreset {
             Self::Quality => {
                 enc.nvenc_preset = NvencPreset::P6;
                 enc.nvenc_tune = NvencTune::Hq;
-                enc.multipass = MultipassMode::FullRes;
                 enc.ten_bit = can_10bit;
-                enc.spatial_aq = true;
-                enc.rc_lookahead = 8;
                 enc.amf_quality = AmfQuality::Quality;
                 enc.cpu_preset = CpuPreset::Medium;
                 enc.audio_bitrate_kbps = 256;
@@ -558,7 +549,7 @@ impl EncoderProfilePreset {
     /// 100% zero-allocation stack comparison (safe to call every UI frame).
     pub fn detect_match(config: &AppConfig) -> Option<Self> {
         let cur = &config.encoder;
-        if cur.rate_control != RateControlMode::VbrCq
+        if cur.rate_control != RateControlMode::ConstQp
             || cur.b_frames != 0
             || config.replay.gop_secs != 2
         {
@@ -572,9 +563,6 @@ impl EncoderProfilePreset {
                               ten_bit: bool,
                               nv_p: NvencPreset,
                               nv_t: NvencTune,
-                              mp: MultipassMode,
-                              aq: bool,
-                              la: u32,
                               amf_q: AmfQuality,
                               cpu_p: CpuPreset|
          -> bool {
@@ -587,9 +575,9 @@ impl EncoderProfilePreset {
             if kind.is_nvenc() {
                 cur.nvenc_preset == nv_p
                     && cur.nvenc_tune == nv_t
-                    && cur.multipass == mp
-                    && cur.spatial_aq == aq
-                    && cur.rc_lookahead == la
+                    && cur.multipass == MultipassMode::Disabled
+                    && !cur.spatial_aq
+                    && cur.rc_lookahead == 0
             } else if kind.is_amf() {
                 cur.amf_quality == amf_q
             } else {
@@ -603,9 +591,6 @@ impl EncoderProfilePreset {
             false,
             NvencPreset::P2,
             NvencTune::Ll,
-            MultipassMode::Disabled,
-            false,
-            0,
             AmfQuality::Speed,
             CpuPreset::Ultrafast,
         ) {
@@ -616,9 +601,6 @@ impl EncoderProfilePreset {
             false,
             NvencPreset::P4,
             NvencTune::Hq,
-            MultipassMode::QuarterRes,
-            true,
-            0,
             AmfQuality::Balanced,
             CpuPreset::Veryfast,
         ) {
@@ -629,9 +611,6 @@ impl EncoderProfilePreset {
             can_10bit,
             NvencPreset::P4,
             NvencTune::Hq,
-            MultipassMode::QuarterRes,
-            true,
-            0,
             AmfQuality::Balanced,
             CpuPreset::Faster,
         ) {
@@ -642,9 +621,6 @@ impl EncoderProfilePreset {
             can_10bit,
             NvencPreset::P6,
             NvencTune::Hq,
-            MultipassMode::FullRes,
-            true,
-            8,
             AmfQuality::Quality,
             CpuPreset::Medium,
         ) {
@@ -926,6 +902,10 @@ mod gpu_encoder_detect_tests {
                 let mut cfg = AppConfig::default();
                 cfg.encoder.encoder = kind;
                 preset.apply(&mut cfg);
+                assert_eq!(cfg.encoder.rate_control, RateControlMode::ConstQp);
+                assert_eq!(cfg.encoder.multipass, MultipassMode::Disabled);
+                assert!(!cfg.encoder.spatial_aq);
+                assert_eq!(cfg.encoder.rc_lookahead, 0);
                 assert_eq!(EncoderProfilePreset::detect_match(&cfg), Some(preset));
                 let (lo, hi) = kind.cq_range();
                 assert!(cfg.encoder.cq_level >= lo && cfg.encoder.cq_level <= hi);
@@ -1265,12 +1245,12 @@ impl Default for EncoderConfig {
             encoder: VideoEncoderKind::NvencAv1,
             nvenc_preset: NvencPreset::P4,
             nvenc_tune: NvencTune::Hq,
-            rate_control: RateControlMode::VbrCq,
-            cq_level: 30,
+            rate_control: RateControlMode::ConstQp,
+            cq_level: 24,
             bitrate_kbps: 15000,
             ten_bit: true,
-            multipass: MultipassMode::QuarterRes,
-            spatial_aq: true,
+            multipass: MultipassMode::Disabled,
+            spatial_aq: false,
             rc_lookahead: 0,
             b_frames: 0,
             amf_quality: AmfQuality::Balanced,

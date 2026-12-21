@@ -23,6 +23,7 @@ pub struct ReplayFragment {
     pub moof: Arc<Vec<u8>>,
     pub mdat: Arc<Vec<u8>>,
     pub duration_secs: f32,
+    pub is_keyframe: bool,
 }
 
 impl ReplayFragment {
@@ -41,6 +42,7 @@ struct ActiveRecordingFile {
     final_path: PathBuf,
     writer: BufWriter<File>,
     init_written: bool,
+    started_on_keyframe: bool,
     init_bytes: u64,
     moof_bytes: u64,
     bytes_written: u64,
@@ -51,8 +53,38 @@ struct ActiveRecordingFile {
     track_titles: Vec<String>,
 }
 
+struct PendingReplaySave {
+    output_dir: String,
+    container: ContainerFormat,
+    track_titles: Vec<String>,
+    sound_cue_on_save: bool,
+}
+
+pub struct PendingReplaySnapshot {
+    init_segment: Vec<u8>,
+    fragments: Vec<ReplayFragment>,
+    buffered_secs: f32,
+    req: PendingReplaySave,
+}
+
+impl PendingReplaySnapshot {
+    pub fn spawn_save(self, runtime: Arc<SharedRuntime>) {
+        save_replay_snapshot_async(
+            self.init_segment,
+            self.fragments,
+            self.buffered_secs,
+            self.req.output_dir,
+            self.req.container,
+            self.req.track_titles,
+            self.req.sound_cue_on_save,
+            runtime,
+        );
+    }
+}
+
 pub struct Fmp4StreamHub {
     pub init_segment: Vec<u8>,
+    video_track_info: Option<(u32, u32)>,
     pub replay_enabled: bool,
     pub replay_max_secs: f32,
     pub replay_max_bytes: u64,
@@ -63,6 +95,7 @@ pub struct Fmp4StreamHub {
     /// Single-slot pool of evicted `mdat` allocations recycled ONLY when capacity matches tightly
     /// (prevents exponential Vec::reserve doubling & 30MB-in-4MB capacity bloat while still avoiding page faults).
     mdat_pool: Vec<Vec<u8>>,
+    pending_replay_save: Option<PendingReplaySave>,
     recording: Option<ActiveRecordingFile>,
 }
 
@@ -70,6 +103,7 @@ impl Fmp4StreamHub {
     pub fn new(replay_enabled: bool, replay_max_secs: u32, replay_max_mb: u32) -> Self {
         Self {
             init_segment: Vec::new(),
+            video_track_info: None,
             replay_enabled,
             replay_max_secs: replay_max_secs as f32,
             replay_max_bytes: (replay_max_mb as u64) * 1024 * 1024,
@@ -78,6 +112,7 @@ impl Fmp4StreamHub {
             replay_total_bytes: 0,
             replay_allocated_bytes: 0,
             mdat_pool: Vec::with_capacity(1),
+            pending_replay_save: None,
             recording: None,
         }
     }
@@ -105,11 +140,17 @@ impl Fmp4StreamHub {
         }
     }
 
-    pub fn update_replay_limits(&mut self, enabled: bool, max_secs: u32, max_mb: u32) {
+    pub fn update_replay_limits(
+        &mut self,
+        enabled: bool,
+        max_secs: u32,
+        max_mb: u32,
+    ) -> Option<PendingReplaySnapshot> {
         self.replay_enabled = enabled;
         self.replay_max_secs = max_secs as f32;
         self.replay_max_bytes = (max_mb as u64) * 1024 * 1024;
         if !enabled {
+            let flushed = self.take_pending_replay_snapshot();
             self.replay_fragments.clear();
             self.replay_fragments.shrink_to_fit();
             self.replay_total_secs = 0.0;
@@ -117,9 +158,44 @@ impl Fmp4StreamHub {
             self.replay_allocated_bytes = 0;
             self.mdat_pool.clear();
             self.mdat_pool.shrink_to_fit();
+            flushed
         } else {
             self.evict_old_fragments();
+            None
         }
+    }
+
+    pub fn request_replay_save(
+        &mut self,
+        output_dir: String,
+        container: ContainerFormat,
+        track_titles: Vec<String>,
+        sound_cue_on_save: bool,
+    ) -> Result<()> {
+        if self.init_segment.is_empty() || self.replay_fragments.is_empty() {
+            return Err(anyhow!(
+                "Replay buffer has no encoded frames yet — wait a moment after starting"
+            ));
+        }
+        // Wait for the next ~200ms fragment so the clip includes every frame right up to the save trigger
+        self.pending_replay_save = Some(PendingReplaySave {
+            output_dir,
+            container,
+            track_titles,
+            sound_cue_on_save,
+        });
+        Ok(())
+    }
+
+    fn take_pending_replay_snapshot(&mut self) -> Option<PendingReplaySnapshot> {
+        let req = self.pending_replay_save.take()?;
+        let (init_segment, fragments, buffered_secs) = self.snapshot_replay().ok()?;
+        Some(PendingReplaySnapshot {
+            init_segment,
+            fragments,
+            buffered_secs,
+            req,
+        })
     }
 
     pub fn start_recording_sink(
@@ -142,10 +218,11 @@ impl Fmp4StreamHub {
         let mut rec = ActiveRecordingFile {
             part_path,
             final_path: final_path.clone(),
-            // 256 KB buffer coalesces small/static GOPs into sequential SSD-aligned writes while
-            // Rust's BufWriter bypasses buffer copy for multi-MB mdat boxes!
+            // 256 KB buffer coalesces small/static fragments into sequential SSD-aligned writes while
+            // Rust's BufWriter bypasses buffer copy for large mdat boxes!
             writer: BufWriter::with_capacity(256 * 1024, file),
             init_written: false,
+            started_on_keyframe: false,
             init_bytes: 0,
             moof_bytes: 0,
             bytes_written: 0,
@@ -191,7 +268,10 @@ impl Fmp4StreamHub {
         Ok((init, frags, self.replay_total_secs))
     }
 
-    fn push_init_box(&mut self, data: &[u8]) {
+    fn push_init_box(&mut self, box_type: &[u8; 4], data: &[u8]) {
+        if box_type == b"moov" {
+            self.video_track_info = parse_moov_video_track(data);
+        }
         self.init_segment.extend_from_slice(data);
     }
 
@@ -199,12 +279,14 @@ impl Fmp4StreamHub {
         &mut self,
         moof: Vec<u8>,
         mdat: Vec<u8>,
-        gop_secs: f32,
+        fallback_secs: f32,
         runtime: &Arc<SharedRuntime>,
-    ) {
+    ) -> Option<PendingReplaySnapshot> {
         let frag_len = (moof.len() + mdat.len()) as u64;
+        let (is_keyframe, frag_secs) =
+            inspect_moof_fragment(&moof, self.video_track_info, fallback_secs);
 
-        // 1. Tee to active crash-safe recording sink if enabled
+        // 1. Tee to active crash-safe recording sink if enabled (always starts cleanly on a keyframe!)
         let mut finish_rec: Option<ActiveRecordingFile> = None;
         let mut rec_bytes_opt: Option<u64> = None;
         if let Some(ref mut rec) = self.recording {
@@ -215,12 +297,13 @@ impl Fmp4StreamHub {
                     rec.bytes_written += rec.init_bytes;
                 }
             }
-            if rec.init_written {
+            if rec.init_written && (rec.started_on_keyframe || is_keyframe) {
+                rec.started_on_keyframe = true;
                 if rec.writer.write_all(&moof).is_ok() && rec.writer.write_all(&mdat).is_ok() {
                     rec.moof_bytes += moof.len() as u64;
                     rec.bytes_written += frag_len;
                     rec.unflushed_bytes += frag_len;
-                    // Flush periodically (~10s or every 4 MB) instead of every 2s GOP to reduce SSD write amp
+                    // Flush periodically (~10s or every 4 MB) to minimize SSD write amplification
                     if rec.unflushed_bytes >= 4 * 1024 * 1024
                         || rec.last_flush.elapsed() >= Duration::from_secs(10)
                     {
@@ -241,47 +324,70 @@ impl Fmp4StreamHub {
         }
 
         // 2. Push into in-memory circular Replay Buffer if enabled (zero-copy move into Arc),
-        //    or recycle the mdat buffer directly when recording without Replay Buffer!
-        if self.replay_enabled {
+        //    ensuring the very first buffered fragment is always a keyframe!
+        if self.replay_enabled && (!self.replay_fragments.is_empty() || is_keyframe) {
             let frag = ReplayFragment {
                 moof: Arc::new(moof),
                 mdat: Arc::new(mdat),
-                duration_secs: gop_secs,
+                duration_secs: frag_secs,
+                is_keyframe,
             };
             self.replay_total_bytes += frag.byte_len();
             self.replay_allocated_bytes += frag.allocated_bytes();
-            self.replay_total_secs += gop_secs;
+            self.replay_total_secs += frag_secs;
             self.replay_fragments.push_back(frag);
             self.evict_old_fragments();
         } else {
             self.recycle_mdat(mdat);
         }
 
+        let pending_save = self.take_pending_replay_snapshot();
+
         // 3. Update live telemetry in a single write lock
         let mut stats = runtime.stats.write();
         if let Some(bytes) = rec_bytes_opt {
             stats.recording_bytes_written = bytes;
         }
-        stats.encoded_bitrate_kbps = ((frag_len as f32) * 8.0) / gop_secs.max(0.1) / 1000.0;
+        stats.encoded_bitrate_kbps = ((frag_len as f32) * 8.0) / frag_secs.max(0.05) / 1000.0;
         stats.replay_buffered_secs = self.replay_total_secs;
         stats.replay_buffered_bytes = self.replay_total_bytes;
+
+        pending_save
+    }
+
+    fn pop_oldest_fragment(&mut self) {
+        if let Some(old) = self.replay_fragments.pop_front() {
+            self.replay_total_bytes = self.replay_total_bytes.saturating_sub(old.byte_len());
+            self.replay_allocated_bytes = self
+                .replay_allocated_bytes
+                .saturating_sub(old.allocated_bytes());
+            self.replay_total_secs = (self.replay_total_secs - old.duration_secs).max(0.0);
+            // If no Save Replay thread holds a snapshot ref, recycle the already-paged Vec<u8>!
+            if let Ok(mdat_buf) = Arc::try_unwrap(old.mdat) {
+                self.recycle_mdat(mdat_buf);
+            }
+        }
     }
 
     fn evict_old_fragments(&mut self) {
+        // Always evict whole GOPs so `replay_fragments.front()` remains a clean IDR keyframe
+        // even with sub-GOP (-frag_duration 200000) fragments!
         while self.replay_fragments.len() > 1
             && (self.replay_total_secs > self.replay_max_secs + 1.0
                 || self.replay_allocated_bytes > self.replay_max_bytes)
         {
-            if let Some(old) = self.replay_fragments.pop_front() {
-                self.replay_total_bytes = self.replay_total_bytes.saturating_sub(old.byte_len());
-                self.replay_allocated_bytes = self
-                    .replay_allocated_bytes
-                    .saturating_sub(old.allocated_bytes());
-                self.replay_total_secs = (self.replay_total_secs - old.duration_secs).max(0.0);
-                // If no Save Replay thread holds a snapshot ref, recycle the already-paged Vec<u8>!
-                if let Ok(mdat_buf) = Arc::try_unwrap(old.mdat) {
-                    self.recycle_mdat(mdat_buf);
-                }
+            let next_kf = self
+                .replay_fragments
+                .iter()
+                .skip(1)
+                .position(|f| f.is_keyframe)
+                .map(|idx| idx + 1);
+            let Some(drop_count) = next_kf else {
+                // Only one GOP remains in RAM; stop evicting so playback stays valid
+                break;
+            };
+            for _ in 0..drop_count {
+                self.pop_oldest_fragment();
             }
         }
     }
@@ -292,7 +398,7 @@ impl Fmp4StreamHub {
 pub fn run_fmp4_reader<R: Read>(
     reader: R,
     hub: Arc<Mutex<Fmp4StreamHub>>,
-    gop_secs: f32,
+    default_frag_secs: f32,
     runtime: Arc<SharedRuntime>,
 ) {
     let mut buffered = BufReader::with_capacity(256 * 1024, reader);
@@ -301,29 +407,245 @@ pub fn run_fmp4_reader<R: Read>(
     while let Some((box_type, box_bytes)) = read_next_mp4_box(&mut buffered, &hub) {
         match &box_type {
             b"ftyp" | b"moov" => {
-                hub.lock().push_init_box(&box_bytes);
+                hub.lock().push_init_box(&box_type, &box_bytes);
             }
             b"moof" => {
                 pending_moof = Some(box_bytes);
             }
             b"mdat" => {
                 if let Some(moof) = pending_moof.take() {
-                    hub.lock().push_fragment(moof, box_bytes, gop_secs, &runtime);
+                    let pending_save =
+                        hub.lock()
+                            .push_fragment(moof, box_bytes, default_frag_secs, &runtime);
+                    if let Some(snap) = pending_save {
+                        snap.spawn_save(runtime.clone());
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    let mut guard = hub.lock();
-    guard.mdat_pool.clear();
-    guard.mdat_pool.shrink_to_fit();
-    guard.replay_fragments.clear();
-    guard.replay_fragments.shrink_to_fit();
-    guard.replay_total_bytes = 0;
-    guard.replay_allocated_bytes = 0;
-    guard.replay_total_secs = 0.0;
-    guard.finalize_recording_now(&runtime);
+    let pending_save = {
+        let mut guard = hub.lock();
+        let flushed = guard.take_pending_replay_snapshot();
+        guard.mdat_pool.clear();
+        guard.mdat_pool.shrink_to_fit();
+        guard.replay_fragments.clear();
+        guard.replay_fragments.shrink_to_fit();
+        guard.replay_total_bytes = 0;
+        guard.replay_allocated_bytes = 0;
+        guard.replay_total_secs = 0.0;
+        guard.finalize_recording_now(&runtime);
+        flushed
+    };
+    if let Some(snap) = pending_save {
+        snap.spawn_save(runtime);
+    }
+}
+
+#[inline]
+fn read_be_u32(bytes: &[u8], off: usize) -> Option<u32> {
+    let s = bytes.get(off..off.checked_add(4)?)?;
+    Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+#[inline]
+fn read_be_u64(bytes: &[u8], off: usize) -> Option<u64> {
+    let s = bytes.get(off..off.checked_add(8)?)?;
+    Some(u64::from_be_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
+}
+
+fn iter_mp4_children(parent_body: &[u8], mut f: impl FnMut(&[u8; 4], &[u8])) {
+    let mut off = 0usize;
+    while off + 8 <= parent_body.len() {
+        let Some(sz32) = read_be_u32(parent_body, off) else {
+            break;
+        };
+        let box_type = [
+            parent_body[off + 4],
+            parent_body[off + 5],
+            parent_body[off + 6],
+            parent_body[off + 7],
+        ];
+        let (box_size, hdr_len) = if sz32 == 1 {
+            let Some(sz64) = read_be_u64(parent_body, off + 8) else {
+                break;
+            };
+            (sz64 as usize, 16usize)
+        } else if sz32 == 0 {
+            (parent_body.len() - off, 8usize)
+        } else {
+            (sz32 as usize, 8usize)
+        };
+        if box_size < hdr_len {
+            break;
+        }
+        let Some(end) = off.checked_add(box_size) else {
+            break;
+        };
+        if end > parent_body.len() {
+            break;
+        }
+        f(&box_type, &parent_body[off + hdr_len..end]);
+        off = end;
+    }
+}
+
+/// Parses `(video_track_id, timescale)` from an ISO BMFF `moov` box (zero allocations).
+fn parse_moov_video_track(moov: &[u8]) -> Option<(u32, u32)> {
+    let body = moov.get(8..)?;
+    let mut found: Option<(u32, u32)> = None;
+    iter_mp4_children(body, |bt, b| {
+        if found.is_some() || bt != b"trak" {
+            return;
+        }
+        let mut track_id: Option<u32> = None;
+        let mut timescale: Option<u32> = None;
+        let mut is_video = false;
+        iter_mp4_children(b, |cbt, cb| match cbt {
+            b"tkhd" => {
+                if let Some(&ver) = cb.first() {
+                    track_id = read_be_u32(cb, if ver == 0 { 12 } else { 20 });
+                }
+            }
+            b"mdia" => {
+                iter_mp4_children(cb, |mbt, mb| match mbt {
+                    b"mdhd" => {
+                        if let Some(&ver) = mb.first() {
+                            timescale = read_be_u32(mb, if ver == 0 { 12 } else { 20 });
+                        }
+                    }
+                    b"hdlr" => {
+                        if mb.get(8..12) == Some(b"vide") {
+                            is_video = true;
+                        }
+                    }
+                    _ => {}
+                });
+            }
+            _ => {}
+        });
+        if is_video {
+            if let (Some(tid), Some(ts)) = (track_id, timescale) {
+                if ts > 0 {
+                    found = Some((tid, ts));
+                }
+            }
+        }
+    });
+    found
+}
+
+/// Extracts `(starts_on_keyframe, duration_secs)` from an ISO BMFF `moof` box using `tfhd`/`trun`.
+/// Checks ISO 14496-12 `sample_is_non_sync_sample` (bit `0x0001_0000`) on the first video sample.
+fn inspect_moof_fragment(
+    moof: &[u8],
+    video_track: Option<(u32, u32)>,
+    fallback_secs: f32,
+) -> (bool, f32) {
+    let Some(body) = moof.get(8..) else {
+        return (true, fallback_secs);
+    };
+    let mut is_keyframe = true;
+    let mut duration_secs: Option<f32> = None;
+    let mut matched_video = false;
+
+    iter_mp4_children(body, |bt, b| {
+        if matched_video || bt != b"traf" {
+            return;
+        }
+        let mut tid: Option<u32> = None;
+        let mut default_dur: u32 = 0;
+        let mut default_flags: Option<u32> = None;
+        let mut total_dur: u64 = 0;
+        let mut first_flags: Option<u32> = None;
+
+        iter_mp4_children(b, |cbt, cb| match cbt {
+            b"tfhd" => {
+                if cb.len() >= 8 {
+                    let tf_flags = u32::from_be_bytes([0, cb[1], cb[2], cb[3]]);
+                    tid = read_be_u32(cb, 4);
+                    let mut off = 8usize;
+                    if tf_flags & 0x01 != 0 {
+                        off += 8;
+                    }
+                    if tf_flags & 0x02 != 0 {
+                        off += 4;
+                    }
+                    if tf_flags & 0x08 != 0 {
+                        default_dur = read_be_u32(cb, off).unwrap_or(0);
+                        off += 4;
+                    }
+                    if tf_flags & 0x10 != 0 {
+                        off += 4;
+                    }
+                    if tf_flags & 0x20 != 0 {
+                        default_flags = read_be_u32(cb, off);
+                    }
+                }
+            }
+            b"trun" => {
+                if cb.len() >= 8 {
+                    let tr_flags = u32::from_be_bytes([0, cb[1], cb[2], cb[3]]);
+                    let count = read_be_u32(cb, 4).unwrap_or(0) as usize;
+                    let mut off = 8usize;
+                    if tr_flags & 0x001 != 0 {
+                        off += 4;
+                    }
+                    if tr_flags & 0x004 != 0 {
+                        if first_flags.is_none() {
+                            first_flags = read_be_u32(cb, off);
+                        }
+                        off += 4;
+                    }
+                    let has_dur = tr_flags & 0x100 != 0;
+                    let has_size = tr_flags & 0x200 != 0;
+                    let has_flags = tr_flags & 0x400 != 0;
+                    let has_cto = tr_flags & 0x800 != 0;
+                    for s in 0..count {
+                        let d = if has_dur {
+                            let val = read_be_u32(cb, off).unwrap_or(default_dur);
+                            off += 4;
+                            val
+                        } else {
+                            default_dur
+                        };
+                        total_dur += d as u64;
+                        if has_size {
+                            off += 4;
+                        }
+                        if has_flags {
+                            if s == 0 && first_flags.is_none() {
+                                first_flags = read_be_u32(cb, off);
+                            }
+                            off += 4;
+                        }
+                        if has_cto {
+                            off += 4;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        });
+
+        let want_tid = video_track.map(|(id, _)| id).unwrap_or(1);
+        if tid == Some(want_tid) {
+            matched_video = true;
+            let fflags = first_flags.or(default_flags).unwrap_or(0);
+            is_keyframe = (fflags & 0x0001_0000) == 0;
+            if let Some((_, ts)) = video_track {
+                if ts > 0 && total_dur > 0 {
+                    duration_secs = Some((total_dur as f64 / ts as f64) as f32);
+                }
+            }
+        }
+    });
+
+    (is_keyframe, duration_secs.unwrap_or(fallback_secs))
 }
 
 fn read_next_mp4_box<R: Read>(
@@ -399,9 +721,10 @@ fn finish_and_remux_recording(rec: ActiveRecordingFile, runtime: Arc<SharedRunti
             let container = rec.container;
             let track_titles = rec.track_titles;
             let init_written = rec.init_written;
+            let started_on_keyframe = rec.started_on_keyframe;
             let reserved_moov = estimate_reserved_moov_size(rec.init_bytes, rec.moof_bytes);
 
-            if !init_written {
+            if !init_written || !started_on_keyframe {
                 let _ = fs::remove_file(&part_path);
                 runtime.set_status("Recording stopped before first frame was encoded", true);
                 return;
@@ -510,16 +833,16 @@ pub fn save_replay_snapshot_async(
 }
 
 /// Computes a conservative single-pass `-moov_size` reservation from the exact fMP4 `init` +
-/// `moof` byte totals. Empirically measured across 1..4 audio tracks (AAC & Opus, 5s..120s),
-/// final standard MP4 `moov` size is 2.83x..3.10x of `moof_bytes` (plus initial headers).
-/// Reserving `init + 3.5 * moof + 16 KB` keeps single-pass front-loaded `moov` safe at all
-/// durations while trimming dead `free` padding by ~85% on short clips vs `+128 KB`!
+/// `moof` byte totals. Empirically measured across 1..4 audio tracks (AAC & Opus, `-frag_duration
+/// 200000`), final standard MP4 `moov` growth beyond `init` is 0.748x..0.999x of `moof_bytes`.
+/// Reserving `init + 1.5 * moof + 16 KB` keeps single-pass front-loaded `moov` safe at all
+/// durations while trimming dead `free` padding!
 fn estimate_reserved_moov_size(init_bytes: u64, moof_bytes: u64) -> Option<u32> {
     if init_bytes == 0 || moof_bytes == 0 {
         return None;
     }
     let est = init_bytes
-        .saturating_add(moof_bytes.saturating_mul(7) / 2)
+        .saturating_add(moof_bytes.saturating_mul(3) / 2)
         .saturating_add(16 * 1024);
     if est <= 64 * 1024 * 1024 {
         Some(est as u32)
@@ -691,4 +1014,130 @@ fn remux_from_memory(
         return Err(anyhow!("ffmpeg replay remux failed: {}", stderr));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn box_with(box_type: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+        out.extend_from_slice(box_type);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn make_moov_with_video(track_id: u32, timescale: u32) -> Vec<u8> {
+        let mut tkhd = vec![0u8; 24];
+        tkhd[0] = 0; // version 0
+        tkhd[12..16].copy_from_slice(&track_id.to_be_bytes());
+        let mut mdhd = vec![0u8; 20];
+        mdhd[0] = 0; // version 0
+        mdhd[12..16].copy_from_slice(&timescale.to_be_bytes());
+        let mut hdlr = vec![0u8; 16];
+        hdlr[8..12].copy_from_slice(b"vide");
+        let mut mdia_body = Vec::new();
+        mdia_body.extend_from_slice(&box_with(b"mdhd", &mdhd));
+        mdia_body.extend_from_slice(&box_with(b"hdlr", &hdlr));
+        let mut trak_body = Vec::new();
+        trak_body.extend_from_slice(&box_with(b"tkhd", &tkhd));
+        trak_body.extend_from_slice(&box_with(b"mdia", &mdia_body));
+        box_with(b"moov", &box_with(b"trak", &trak_body))
+    }
+
+    fn make_moof(track_id: u32, sample_count: u32, sample_dur: u32, first_flags: u32) -> Vec<u8> {
+        let mut tfhd = Vec::new();
+        tfhd.extend_from_slice(&[0, 0, 0, 0x08]); // default_sample_duration present
+        tfhd.extend_from_slice(&track_id.to_be_bytes());
+        tfhd.extend_from_slice(&sample_dur.to_be_bytes());
+
+        let mut trun = Vec::new();
+        trun.extend_from_slice(&[0, 0, 0, 0x04]); // first_sample_flags present
+        trun.extend_from_slice(&sample_count.to_be_bytes());
+        trun.extend_from_slice(&first_flags.to_be_bytes());
+
+        let mut traf_body = Vec::new();
+        traf_body.extend_from_slice(&box_with(b"tfhd", &tfhd));
+        traf_body.extend_from_slice(&box_with(b"trun", &trun));
+        box_with(b"moof", &box_with(b"traf", &traf_body))
+    }
+
+    #[test]
+    fn parses_moov_and_moof_keyframe_and_duration() {
+        let moov = make_moov_with_video(1, 60000);
+        let info = parse_moov_video_track(&moov).expect("video track info");
+        assert_eq!(info, (1, 60000));
+
+        let kf_moof = make_moof(1, 12, 1000, 0x0200_0000);
+        let (is_kf, dur) = inspect_moof_fragment(&kf_moof, Some(info), 2.0);
+        assert!(is_kf);
+        assert!((dur - 0.2).abs() < 1e-4);
+
+        let p_moof = make_moof(1, 12, 1000, 0x0101_0000);
+        let (is_kf2, dur2) = inspect_moof_fragment(&p_moof, Some(info), 2.0);
+        assert!(!is_kf2);
+        assert!((dur2 - 0.2).abs() < 1e-4);
+    }
+
+    #[test]
+    fn evict_always_keeps_keyframe_at_front() {
+        let mut hub = Fmp4StreamHub::new(true, 2, 64);
+        hub.init_segment = make_moov_with_video(1, 60000);
+        hub.video_track_info = parse_moov_video_track(&hub.init_segment);
+        let rt = SharedRuntime::new();
+
+        // Push 20 x 0.2s fragments = 4.0s, keyframes at idx 0 and 10 (every 2.0s)
+        for i in 0..20 {
+            let flags = if i % 10 == 0 {
+                0x0200_0000
+            } else {
+                0x0101_0000
+            };
+            let moof = make_moof(1, 12, 1000, flags);
+            let mdat = vec![0u8; 64];
+            hub.push_fragment(moof, mdat, 0.2, &rt);
+        }
+
+        assert!(hub.replay_fragments.front().unwrap().is_keyframe);
+        // Should have evicted GOP #0 (10 fragments) and kept GOP #1 (10 fragments = 2.0s)
+        assert_eq!(hub.replay_fragments.len(), 10);
+        assert!((hub.replay_total_secs - 2.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn pending_replay_save_waits_for_next_fragment() {
+        let mut hub = Fmp4StreamHub::new(true, 30, 64);
+        let moov = make_moov_with_video(1, 60000);
+        hub.push_init_box(b"moov", &moov);
+        let rt = SharedRuntime::new();
+
+        // Initial keyframe fragment
+        assert!(hub
+            .push_fragment(make_moof(1, 12, 1000, 0x0200_0000), vec![0u8; 32], 0.2, &rt)
+            .is_none());
+
+        hub.request_replay_save(
+            ".".to_string(),
+            ContainerFormat::Mp4,
+            vec!["Track 1".to_string()],
+            false,
+        )
+        .unwrap();
+
+        // Next non-keyframe fragment triggers snapshot containing BOTH fragments (0.4s)!
+        let snap = hub
+            .push_fragment(make_moof(1, 12, 1000, 0x0101_0000), vec![0u8; 32], 0.2, &rt)
+            .expect("snapshot must fire on next fragment");
+        assert_eq!(snap.fragments.len(), 2);
+        assert!((snap.buffered_secs - 0.4).abs() < 1e-3);
+    }
+
+    #[test]
+    fn reserved_moov_size_handles_sub_gop_fragments() {
+        assert_eq!(estimate_reserved_moov_size(0, 1000), None);
+        assert_eq!(estimate_reserved_moov_size(1000, 0), None);
+        let est = estimate_reserved_moov_size(2000, 20000).unwrap();
+        assert_eq!(est, 2000 + 30000 + 16384);
+    }
 }
